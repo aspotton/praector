@@ -1508,6 +1508,18 @@ func (s *Scheduler) observeDirectiveTraceabilityGaps(collectionID string, consum
 // CLI flag, or schema column for it.
 const stuckFloorRefusalThreshold = 3
 
+// collectionEscalationRoundCap bounds the total collection-block escalation escalations at 3
+// rounds (rounds 0-2 each raise one Coordinator attention). From round 3 the collection twin
+// raises NO further attention and emits a single terminal ESCALATION_EXHAUSTED marker instead.
+// Like stuckFloorRefusalThreshold it is an internal constant by design: no config knob, CLI
+// flag, or schema column.
+const collectionEscalationRoundCap = 3
+
+// escalationExhaustedEvent is the terminal, once-per-fingerprint marker emitted when the
+// collection-block escalation cap is reached. It is listed in stuckFloorNonMovementEvents so
+// its own emission never masquerades as graph movement for the per-task twin.
+const escalationExhaustedEvent = "ESCALATION_EXHAUSTED"
+
 // stuckFloorNonMovementEvents are scheduler-internal labels that must NOT count as
 // graph movement in the stuck-floor liveness predicate. A floor-held READY implement
 // re-emits a PREFLIGHT_FLOOR_HELD / PLAN_REVIEW_FLOOR_HELD label every poll cycle, so
@@ -1517,11 +1529,15 @@ const stuckFloorRefusalThreshold = 3
 // rule exists to prevent. Every OTHER event (a real task status transition, a
 // TASK_CREATED, an integration or result write) IS graph movement and suppresses the
 // rule, which also makes a successful later claim (task status -> RUNNING) reset it.
+// ESCALATION_EXHAUSTED is a terminal observability label, so it is listed; the heal
+// PLANNED_REVIEW_CARRIED is NOT (it is a real verifies-edge mutation and must count as
+// movement, mirroring REPAIR_LINEAGE_BACKFILLED's deliberate exclusion).
 var stuckFloorNonMovementEvents = map[string]bool{
 	"PREFLIGHT_FLOOR_HELD":            true,
 	"PLAN_REVIEW_FLOOR_HELD":          true,
 	"COORDINATOR_ATTENTION_REQUESTED": true,
 	"STUCK_FLOOR_ATTENTION":           true,
+	"ESCALATION_EXHAUSTED":            true,
 	acceptanceReadinessEvent:          true,
 }
 
@@ -1599,7 +1615,7 @@ func (s *Scheduler) observeStuckFloorHolds(c Row, tasks Rows, fp string) {
 		// raises attention once and a real change re-arms it. An outstanding attention
 		// is already handling the condition (the attention task itself changes the
 		// fingerprint, so the marker alone would re-arm on the next cycle).
-		if s.stuckFloorAttentionRaised(pid, cid, tid, fp) || s.stuckFloorAttentionOutstanding(tasks) {
+		if s.stuckFloorAttentionRaised(pid, cid, tid, fp, -1) || s.stuckFloorAttentionOutstanding(tasks) {
 			continue
 		}
 		reason := "Implement " + tid + " is held by the artifact " + holdKind +
@@ -1634,22 +1650,42 @@ func (s *Scheduler) observeStuckCollectionBlock(c Row, tasks Rows, fp string) {
 	if caller == "" {
 		return // RequestCoordinatorAttention rejects a coordinator caller; need a concrete non-coordinator task
 	}
-	if s.stuckFloorAttentionRaised(pid, cid, "", fp) {
-		return
-	}
 	// Name the mechanical predicate the terminal-decision cores are actually
 	// holding this collection on, projected from the SAME cores as
 	// terminalStateForCollection (never a parallel predicate), instead of the
 	// former speculative recovery/floor-predicate guess.
 	predicate, offending := s.Store.CollectionBlockedReason(cid)
+	// An empty predicate means the decision cores are NOT holding this collection:
+	// it is BLOCKED only transiently and the terminal recompute at the tail of this
+	// same reconcile pass will flip it to COMPLETE/RUNNING. That is not a structural
+	// stuck cause, so the twin stays pure detection and does not escalate it. This is
+	// what lets the planned-review carry sweep above resolve a healable coverage gap
+	// in the same tick without a spurious coordinator attention.
 	if predicate == "" {
-		predicate, offending = "COLLECTION_BLOCKED_REASON", ""
+		return
+	}
+	// Round-bounded escalation re-arm (DEC-C). The dedup marker is keyed to the
+	// material-plan fingerprint, which is invariant under coordinator graph repair
+	// (coordinator attentions are not material profiles), so an ineffective round that
+	// leaves the named predicate unchanged would otherwise suppress re-escalation
+	// forever. Including the COMPLETED attention round re-arms the sweep exactly once
+	// more per completed ineffective round. An outstanding (nonterminal) attention still
+	// suppresses above, unchanged. Cross-source sensitivity is intended and documented:
+	// the round counts every COMPLETED "Coordinator attention" task regardless of source;
+	// the cap bounds the total.
+	round := s.stuckFloorEscalationRound(tasks)
+	if round >= collectionEscalationRoundCap {
+		s.raiseEscalationExhausted(pid, cid, fp, round)
+		return
+	}
+	if s.stuckFloorAttentionRaised(pid, cid, "", fp, round) {
+		return
 	}
 	reason := "Collection " + cid + " is BLOCKED but its graph contains no nonterminal or blocking task, so no graph movement can occur; the holding predicate is " + predicate + "."
 	if offending != "" {
 		reason += " Offending task(s): " + offending + "."
 	}
-	s.raiseStuckFloorAttention(pid, cid, "", fp, "collection_block", caller, reason, Row{"blocked_reason": predicate, "offending": offending})
+	s.raiseStuckFloorAttention(pid, cid, "", fp, "collection_block", caller, reason, Row{"blocked_reason": predicate, "offending": offending, "round": round})
 }
 
 // raiseStuckFloorAttention emits the durable STUCK_FLOOR_ATTENTION marker (the dedup
@@ -1823,15 +1859,27 @@ func (s *Scheduler) stuckFloorPrereqActive(task Row) bool {
 // exists for this scope at the CURRENT material-plan fingerprint. Matching on the
 // fingerprint (the same graph state the no-movement gate uses) means a stuck graph fires
 // once and a genuine change (a new fingerprint) re-arms the rule.
-func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string) bool {
+//
+// The optional round component (DEC-C): when round is negative the match is fingerprint-only,
+// exactly the per-task twin's historical behaviour. When round is >= 0 the marker must ALSO
+// carry the same escalation round, so a completed ineffective round (which does NOT move the
+// fingerprint) re-arms the collection-block twin once more. Markers written before this change
+// carry no round field, and I() over an absent field is 0, so a legacy marker matches round 0
+// byte-compatibly.
+func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string, round int) bool {
 	evts, err := s.Store.ListEvents(pid, cid, tid, "STUCK_FLOOR_ATTENTION", "", "", 0)
 	if err != nil {
 		return false
 	}
 	for _, ev := range evts {
-		if S(JSONMap(S(ev, "payload_json")), "fingerprint") == fp {
-			return true
+		payload := JSONMap(S(ev, "payload_json"))
+		if S(payload, "fingerprint") != fp {
+			continue
 		}
+		if round >= 0 && I(payload, "round") != round {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -1839,14 +1887,50 @@ func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string) bool {
 // stuckFloorAttentionOutstanding reports whether a "Coordinator attention" coordinator
 // is already nonterminal (running / ready / waiting). That attention is itself the
 // advisory graph-shaping response to a stuck state; stacking another every cycle would
-// storm, so the sweep waits for the coordinator to be handled.
+// storm, so the sweep waits for the coordinator to be handled. The attention identity
+// resolves through the single named isCoordinatorAttentionTask helper.
 func (s *Scheduler) stuckFloorAttentionOutstanding(tasks Rows) bool {
 	for _, t := range tasks {
-		if S(t, "profile") == "coordinator" && S(t, "title") == "Coordinator attention" && stuckFloorActiveAttentionStatuses[S(t, "status")] {
+		if isCoordinatorAttentionTask(t) && stuckFloorActiveAttentionStatuses[S(t, "status")] {
 			return true
 		}
 	}
 	return false
+}
+
+// stuckFloorEscalationRound counts the COMPLETED "Coordinator attention" tasks in a
+// collection as the escalation round number. Coordinator attentions are not material
+// profiles, so the material-plan fingerprint never moves when one completes — this count
+// is the only lever that re-arms the collection-block twin after an ineffective round. It
+// is deliberately cross-source (a completed attention raised by any seam advances it); the
+// cap bounds the total. The attention-title identity resolves through the single named
+// isCoordinatorAttentionTask helper (never a new inline title query).
+func (s *Scheduler) stuckFloorEscalationRound(tasks Rows) int {
+	round := 0
+	for _, t := range tasks {
+		if isCoordinatorAttentionTask(t) && S(t, "status") == TaskComplete {
+			round++
+		}
+	}
+	return round
+}
+
+// raiseEscalationExhausted emits the single terminal ESCALATION_EXHAUSTED marker once the
+// collection-block escalation cap is reached. Like the acceptance-readiness would-block
+// marker it dedups on the material-plan fingerprint via its own existence check, so a
+// post-cap graph never storms regardless of how many further ticks run. ESCALATION_EXHAUSTED
+// is listed in stuckFloorNonMovementEvents so emitting it never counts as graph movement and
+// never suppresses the per-task twin.
+func (s *Scheduler) raiseEscalationExhausted(pid, cid, fp string, round int) {
+	evts, err := s.Store.ListEvents(pid, cid, "", escalationExhaustedEvent, "", "", 0)
+	if err == nil {
+		for _, ev := range evts {
+			if S(JSONMap(S(ev, "payload_json")), "fingerprint") == fp {
+				return
+			}
+		}
+	}
+	_ = s.Store.Event(pid, cid, "", "", escalationExhaustedEvent, Row{"fingerprint": fp, "rounds": round})
 }
 
 // projectLimits resolves a project's durable limits for RequestCoordinatorAttention.
@@ -2815,6 +2899,130 @@ func (s *Scheduler) backfillRepairLineageCarryEdges(cid string) (int, error) {
 	return added, nil
 }
 
+// plannedReviewCarrySweepEvent is the durable audit event naming a passing
+// coordinator-planned review whose only link to an implementation was a depends_on
+// prerequisite: the sweep attaches the missing implementation->review verifies carry
+// edge and emits exactly one event per carrying review. Like REPAIR_LINEAGE_BACKFILLED
+// it is a real graph mutation and is deliberately kept OUT of
+// stuckFloorNonMovementEvents so the heal itself counts as movement.
+const plannedReviewCarrySweepEvent = "PLANNED_REVIEW_CARRIED"
+
+// backfillPlannedReviewCarryEdges is the daemon-side heal for the planned-review
+// coverage deadlock: a fully-terminal, fully-passing Collection that reconciles
+// permanently BLOCKED with a named COVERAGE_GAP because a coordinator-planned review
+// verified its implementation but carried ONLY a plain depends_on prerequisite (never a
+// verifies edge and never the review-parent shape), a shape that ensureReview's
+// FindRelatedReview guard silently skipped. It is the recovery NET for graphs whose
+// verifies edges were never attached at creation (the creation seams now attach them).
+//
+// Gating (DEC-A): the sweep runs ONLY for a COHERENT (planningGateCoherent) Collection
+// that is currently BLOCKED with the shared collectionBlockedReason projection naming
+// COVERAGE_GAP, and it heals exactly the implements that predicate already names. The
+// projection requires all tasks terminal and the cores to be holding on coverage, so a
+// pre-cutoff collection (TestRepairLineageBackfillIgnoresPassingReviewOutsideLineage's
+// forced 2020-01-01 fixture), a policy-required collection, and any collection the cores
+// are NOT blocking are byte-identical no-ops by construction, and an already-healthy
+// graph performs zero writes.
+//
+// The detector is DISJOINT from backfillRepairLineageCarryEdges: that sweep anchors on a
+// COMPLETE verdict=fail review; this one anchors on none. A passing review whose only link
+// is a depends_on onto a coverage-missing COMPLETE implement is exactly the shape the
+// repair-lineage sweep pins UNHEALED, and the coherence+COVERAGE_GAP gate is what keeps the
+// two from double-healing or relaxing the pinned negative. The coverage rule
+// (ImplementationsMissingPassingReviewFromRows) is NEVER widened: this adds verifies edges
+// and events only. A plain depends_on never counts as coverage on its own; the heal is what
+// converts a genuinely-passing planned review into counted coverage.
+func (s *Scheduler) backfillPlannedReviewCarryEdges(cid string) (int, error) {
+	if s.Store == nil {
+		return 0, nil
+	}
+	c, err := s.Store.GetCollection(cid)
+	if err != nil {
+		return 0, err
+	}
+	if S(c, "status") != "BLOCKED" || !planningGateCoherent(c) {
+		return 0, nil
+	}
+	predicate, offending := s.Store.CollectionBlockedReason(cid)
+	if predicate != blockedReasonCoverageGap {
+		return 0, nil
+	}
+	covMissing := map[string]bool{}
+	for _, id := range strings.Split(offending, ",") {
+		if id != "" {
+			covMissing[id] = true
+		}
+	}
+	if len(covMissing) == 0 {
+		return 0, nil
+	}
+	tasks, err := s.Store.ListTasks(cid)
+	if err != nil {
+		return 0, err
+	}
+	edges, err := s.Store.ListEdges(cid)
+	if err != nil {
+		return 0, err
+	}
+	by := map[string]Row{}
+	for _, t := range tasks {
+		by[S(t, "id")] = t
+	}
+	// Strict Go-side key set (the existing ListEdges pre-check pattern) so a repeated tick
+	// is a genuine byte-idempotent no-op: a zero-row INSERT IGNORE through AddEdge's verifies
+	// branch still commits a Dolt transaction every tick, so healthy graphs must never reach
+	// AddEdge at all.
+	keys := map[string]bool{}
+	// depTargets indexes each depends_on edge by its prerequisite so a coverage-missing
+	// implement can enumerate the reviews that were created to review it.
+	depTargets := map[string][]string{}
+	for _, e := range edges {
+		keys[S(e, "from_task_id")+"\x00"+S(e, "to_task_id")+"\x00"+S(e, "relation")] = true
+		if S(e, "relation") == "depends_on" {
+			depTargets[S(e, "from_task_id")] = append(depTargets[S(e, "from_task_id")], S(e, "to_task_id"))
+		}
+	}
+	added := 0
+	for _, impl := range tasks {
+		if S(impl, "profile") != "implement" || !covMissing[S(impl, "id")] {
+			continue
+		}
+		// carriedByReview groups healed edges so one PLANNED_REVIEW_CARRIED is emitted per
+		// carrying review even when the same review depends on several coverage-missing
+		// implements (it ran once against the shared integrated candidate).
+		carriedByReview := map[string][]string{}
+		for _, to := range depTargets[S(impl, "id")] {
+			r := by[to]
+			if r == nil || S(r, "profile") != "review" || S(r, "status") != TaskComplete {
+				continue
+			}
+			if strings.ToLower(strings.TrimSpace(S(M(r, "result"), "verdict"))) != "pass" {
+				continue
+			}
+			k := S(impl, "id") + "\x00" + S(r, "id") + "\x00verifies"
+			if keys[k] {
+				continue
+			}
+			// The verifies edge bypasses the depends_on cycle guard by relation, exactly like
+			// every existing carry edge (AddEdge's non-depends_on branch is a bare INSERT IGNORE).
+			if err := s.Store.AddEdge(S(impl, "id"), S(r, "id"), cid, "verifies"); err != nil {
+				return added, err
+			}
+			keys[k] = true
+			added++
+			carriedByReview[S(r, "id")] = append(carriedByReview[S(r, "id")], S(impl, "id"))
+		}
+		for rid, carried := range carriedByReview {
+			// PLANNED_REVIEW_CARRIED is deliberately kept OUT of stuckFloorNonMovementEvents:
+			// the heal is a real graph mutation, so counting it as movement (which suppresses
+			// the stuck-floor / acceptance-readiness twins on the next tick) is the intended,
+			// stated choice rather than a silent side effect.
+			_ = s.Store.Event(S(c, "project_id"), cid, rid, "", plannedReviewCarrySweepEvent, Row{"carrying_review_task_id": rid, "carried_implementation_task_ids": carried})
+		}
+	}
+	return added, nil
+}
+
 func (s *Scheduler) reconcileCollection(collectionID string) (string, error) {
 	_, cycle, err := s.Store.RepairLegacyDependencyCycles(collectionID)
 	if err != nil {
@@ -2852,6 +3060,18 @@ func (s *Scheduler) reconcileCollection(collectionID string) (string, error) {
 	}
 	if _, err = s.Store.RefreshWaitingTasks(collectionID); err != nil {
 		return "", err
+	}
+	// Planned-review coverage carry backfill: heal a settled COHERENT BLOCKED Collection
+	// whose only blocker is a COVERAGE_GAP over a COMPLETE implement that a coordinator-
+	// planned COMPLETE review already verified by a passing verdict carried ONLY as a
+	// depends_on prerequisite (no verifies edge, no review parent). It is a strict no-op on
+	// every other graph and runs BEFORE the stuck-floor escalation below so a deterministically
+	// healable coverage gap self-resolves instead of escalating a spurious coordinator
+	// attention; observeStuckFloors stays pure detection for any remaining structural stuck
+	// cause. It is disjoint from the repair-lineage sweep below (that one requires a
+	// verdict=fail anchor; this one requires none). Errors tolerated; never fails reconcile.
+	if _, err := s.backfillPlannedReviewCarryEdges(collectionID); err != nil {
+		fmt.Printf("praector: collection %s planned-review carry sweep failed: %v\n", collectionID, err)
 	}
 	// Stuck-floor liveness: surface a permanently-held READY implement or a permanently
 	// BLOCKED no-work Collection as one non-blocking Coordinator attention. It never
