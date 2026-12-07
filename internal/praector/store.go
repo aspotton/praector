@@ -1456,6 +1456,24 @@ func (s *Store) materialPlanFingerprintLocked(cid, obj string, legacy bool) (str
 // and must never be merged with this predicate.
 var generationCoordinatorTitles = []string{"Initial coordination", "Acceptance revision"}
 
+// coordinatorAttentionTitle is the SINGLE named source of truth for the title of the
+// non-blocking Coordinator attention task that every liveness/escalation seam spawns
+// (RequestCoordinatorAttention, the stuck-floor twins, the task-failure and integration-
+// failure sites all share it). Like generationCoordinatorTitles it owns ONLY the title
+// identity, never the status conditions; every consumer that must recognise an attention
+// task (the outstanding storm guard, the new collection-block escalation round counter)
+// resolves through isCoordinatorAttentionTask so the two cannot drift and no new inline
+// title query is introduced. It is deliberately DISTINCT from generationCoordinatorTitles:
+// a Coordinator attention is a within-generation helper, not a generation-creating
+// coordinator, and must never be added to that list.
+const coordinatorAttentionTitle = "Coordinator attention"
+
+// isCoordinatorAttentionTask is the single named Go predicate for the attention identity.
+// It matches profile and title only; each caller keeps its own status condition.
+func isCoordinatorAttentionTask(r Row) bool {
+	return r != nil && S(r, "profile") == "coordinator" && S(r, "title") == coordinatorAttentionTitle
+}
+
 // generationCoordinatorTitlePredicate builds the SQL WHERE fragment that matches a
 // coordinator task whose title creates a generation. It is the store/SQL form of
 // the single named generation-title source and must stay byte-identical to the
@@ -2274,7 +2292,7 @@ func (s *Store) RequestCoordinatorAttention(callerID, reason string, blocking bo
 	if depth > limits.MaxTaskDepth {
 		return nil, false, errors.New("maximum task depth reached")
 	}
-	t, created, err := s.CreateTask(CreateTaskOptions{ProjectID: S(caller, "project_id"), CollectionID: S(caller, "collection_id"), Profile: "coordinator", Title: "Coordinator attention", Objective: "Re-evaluate the collection plan because: " + reason, Reason: reason, ParentTaskID: callerID, RequestedByTaskID: callerID, WorkspaceMode: "collection", Depth: depth, AllowDedupe: false, SpawnedByTaskID: callerID, BlockingCallerTaskID: func() string {
+	t, created, err := s.CreateTask(CreateTaskOptions{ProjectID: S(caller, "project_id"), CollectionID: S(caller, "collection_id"), Profile: "coordinator", Title: coordinatorAttentionTitle, Objective: "Re-evaluate the collection plan because: " + reason, Reason: reason, ParentTaskID: callerID, RequestedByTaskID: callerID, WorkspaceMode: "collection", Depth: depth, AllowDedupe: false, SpawnedByTaskID: callerID, BlockingCallerTaskID: func() string {
 		if blocking {
 			return callerID
 		}

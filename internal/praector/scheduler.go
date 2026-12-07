@@ -1508,6 +1508,18 @@ func (s *Scheduler) observeDirectiveTraceabilityGaps(collectionID string, consum
 // CLI flag, or schema column for it.
 const stuckFloorRefusalThreshold = 3
 
+// collectionEscalationRoundCap bounds the total collection-block escalation escalations at 3
+// rounds (rounds 0-2 each raise one Coordinator attention). From round 3 the collection twin
+// raises NO further attention and emits a single terminal ESCALATION_EXHAUSTED marker instead.
+// Like stuckFloorRefusalThreshold it is an internal constant by design: no config knob, CLI
+// flag, or schema column.
+const collectionEscalationRoundCap = 3
+
+// escalationExhaustedEvent is the terminal, once-per-fingerprint marker emitted when the
+// collection-block escalation cap is reached. It is listed in stuckFloorNonMovementEvents so
+// its own emission never masquerades as graph movement for the per-task twin.
+const escalationExhaustedEvent = "ESCALATION_EXHAUSTED"
+
 // stuckFloorNonMovementEvents are scheduler-internal labels that must NOT count as
 // graph movement in the stuck-floor liveness predicate. A floor-held READY implement
 // re-emits a PREFLIGHT_FLOOR_HELD / PLAN_REVIEW_FLOOR_HELD label every poll cycle, so
@@ -1517,11 +1529,15 @@ const stuckFloorRefusalThreshold = 3
 // rule exists to prevent. Every OTHER event (a real task status transition, a
 // TASK_CREATED, an integration or result write) IS graph movement and suppresses the
 // rule, which also makes a successful later claim (task status -> RUNNING) reset it.
+// ESCALATION_EXHAUSTED is a terminal observability label, so it is listed; the heal
+// PLANNED_REVIEW_CARRIED is NOT (it is a real verifies-edge mutation and must count as
+// movement, mirroring REPAIR_LINEAGE_BACKFILLED's deliberate exclusion).
 var stuckFloorNonMovementEvents = map[string]bool{
 	"PREFLIGHT_FLOOR_HELD":            true,
 	"PLAN_REVIEW_FLOOR_HELD":          true,
 	"COORDINATOR_ATTENTION_REQUESTED": true,
 	"STUCK_FLOOR_ATTENTION":           true,
+	"ESCALATION_EXHAUSTED":            true,
 	acceptanceReadinessEvent:          true,
 }
 
@@ -1599,7 +1615,7 @@ func (s *Scheduler) observeStuckFloorHolds(c Row, tasks Rows, fp string) {
 		// raises attention once and a real change re-arms it. An outstanding attention
 		// is already handling the condition (the attention task itself changes the
 		// fingerprint, so the marker alone would re-arm on the next cycle).
-		if s.stuckFloorAttentionRaised(pid, cid, tid, fp) || s.stuckFloorAttentionOutstanding(tasks) {
+		if s.stuckFloorAttentionRaised(pid, cid, tid, fp, -1) || s.stuckFloorAttentionOutstanding(tasks) {
 			continue
 		}
 		reason := "Implement " + tid + " is held by the artifact " + holdKind +
@@ -1634,9 +1650,6 @@ func (s *Scheduler) observeStuckCollectionBlock(c Row, tasks Rows, fp string) {
 	if caller == "" {
 		return // RequestCoordinatorAttention rejects a coordinator caller; need a concrete non-coordinator task
 	}
-	if s.stuckFloorAttentionRaised(pid, cid, "", fp) {
-		return
-	}
 	// Name the mechanical predicate the terminal-decision cores are actually
 	// holding this collection on, projected from the SAME cores as
 	// terminalStateForCollection (never a parallel predicate), instead of the
@@ -1651,11 +1664,28 @@ func (s *Scheduler) observeStuckCollectionBlock(c Row, tasks Rows, fp string) {
 	if predicate == "" {
 		return
 	}
+	// Round-bounded escalation re-arm (DEC-C). The dedup marker is keyed to the
+	// material-plan fingerprint, which is invariant under coordinator graph repair
+	// (coordinator attentions are not material profiles), so an ineffective round that
+	// leaves the named predicate unchanged would otherwise suppress re-escalation
+	// forever. Including the COMPLETED attention round re-arms the sweep exactly once
+	// more per completed ineffective round. An outstanding (nonterminal) attention still
+	// suppresses above, unchanged. Cross-source sensitivity is intended and documented:
+	// the round counts every COMPLETED "Coordinator attention" task regardless of source;
+	// the cap bounds the total.
+	round := s.stuckFloorEscalationRound(tasks)
+	if round >= collectionEscalationRoundCap {
+		s.raiseEscalationExhausted(pid, cid, fp, round)
+		return
+	}
+	if s.stuckFloorAttentionRaised(pid, cid, "", fp, round) {
+		return
+	}
 	reason := "Collection " + cid + " is BLOCKED but its graph contains no nonterminal or blocking task, so no graph movement can occur; the holding predicate is " + predicate + "."
 	if offending != "" {
 		reason += " Offending task(s): " + offending + "."
 	}
-	s.raiseStuckFloorAttention(pid, cid, "", fp, "collection_block", caller, reason, Row{"blocked_reason": predicate, "offending": offending})
+	s.raiseStuckFloorAttention(pid, cid, "", fp, "collection_block", caller, reason, Row{"blocked_reason": predicate, "offending": offending, "round": round})
 }
 
 // raiseStuckFloorAttention emits the durable STUCK_FLOOR_ATTENTION marker (the dedup
@@ -1829,15 +1859,27 @@ func (s *Scheduler) stuckFloorPrereqActive(task Row) bool {
 // exists for this scope at the CURRENT material-plan fingerprint. Matching on the
 // fingerprint (the same graph state the no-movement gate uses) means a stuck graph fires
 // once and a genuine change (a new fingerprint) re-arms the rule.
-func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string) bool {
+//
+// The optional round component (DEC-C): when round is negative the match is fingerprint-only,
+// exactly the per-task twin's historical behaviour. When round is >= 0 the marker must ALSO
+// carry the same escalation round, so a completed ineffective round (which does NOT move the
+// fingerprint) re-arms the collection-block twin once more. Markers written before this change
+// carry no round field, and I() over an absent field is 0, so a legacy marker matches round 0
+// byte-compatibly.
+func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string, round int) bool {
 	evts, err := s.Store.ListEvents(pid, cid, tid, "STUCK_FLOOR_ATTENTION", "", "", 0)
 	if err != nil {
 		return false
 	}
 	for _, ev := range evts {
-		if S(JSONMap(S(ev, "payload_json")), "fingerprint") == fp {
-			return true
+		payload := JSONMap(S(ev, "payload_json"))
+		if S(payload, "fingerprint") != fp {
+			continue
 		}
+		if round >= 0 && I(payload, "round") != round {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -1845,14 +1887,50 @@ func (s *Scheduler) stuckFloorAttentionRaised(pid, cid, tid, fp string) bool {
 // stuckFloorAttentionOutstanding reports whether a "Coordinator attention" coordinator
 // is already nonterminal (running / ready / waiting). That attention is itself the
 // advisory graph-shaping response to a stuck state; stacking another every cycle would
-// storm, so the sweep waits for the coordinator to be handled.
+// storm, so the sweep waits for the coordinator to be handled. The attention identity
+// resolves through the single named isCoordinatorAttentionTask helper.
 func (s *Scheduler) stuckFloorAttentionOutstanding(tasks Rows) bool {
 	for _, t := range tasks {
-		if S(t, "profile") == "coordinator" && S(t, "title") == "Coordinator attention" && stuckFloorActiveAttentionStatuses[S(t, "status")] {
+		if isCoordinatorAttentionTask(t) && stuckFloorActiveAttentionStatuses[S(t, "status")] {
 			return true
 		}
 	}
 	return false
+}
+
+// stuckFloorEscalationRound counts the COMPLETED "Coordinator attention" tasks in a
+// collection as the escalation round number. Coordinator attentions are not material
+// profiles, so the material-plan fingerprint never moves when one completes — this count
+// is the only lever that re-arms the collection-block twin after an ineffective round. It
+// is deliberately cross-source (a completed attention raised by any seam advances it); the
+// cap bounds the total. The attention-title identity resolves through the single named
+// isCoordinatorAttentionTask helper (never a new inline title query).
+func (s *Scheduler) stuckFloorEscalationRound(tasks Rows) int {
+	round := 0
+	for _, t := range tasks {
+		if isCoordinatorAttentionTask(t) && S(t, "status") == TaskComplete {
+			round++
+		}
+	}
+	return round
+}
+
+// raiseEscalationExhausted emits the single terminal ESCALATION_EXHAUSTED marker once the
+// collection-block escalation cap is reached. Like the acceptance-readiness would-block
+// marker it dedups on the material-plan fingerprint via its own existence check, so a
+// post-cap graph never storms regardless of how many further ticks run. ESCALATION_EXHAUSTED
+// is listed in stuckFloorNonMovementEvents so emitting it never counts as graph movement and
+// never suppresses the per-task twin.
+func (s *Scheduler) raiseEscalationExhausted(pid, cid, fp string, round int) {
+	evts, err := s.Store.ListEvents(pid, cid, "", escalationExhaustedEvent, "", "", 0)
+	if err == nil {
+		for _, ev := range evts {
+			if S(JSONMap(S(ev, "payload_json")), "fingerprint") == fp {
+				return
+			}
+		}
+	}
+	_ = s.Store.Event(pid, cid, "", "", escalationExhaustedEvent, Row{"fingerprint": fp, "rounds": round})
 }
 
 // projectLimits resolves a project's durable limits for RequestCoordinatorAttention.
