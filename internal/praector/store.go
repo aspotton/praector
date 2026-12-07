@@ -1042,6 +1042,15 @@ type CreateTaskOptions struct {
 	SpawnedByTaskID, BlockingCallerTaskID                                 string
 	GateImplementTasks                                                    bool
 	CriticBaselineTaskID, CriticBaselineFingerprint, CriticBaselineSource string
+	// AttachReviewVerifies makes CreateTask attach an implement->review verifies carry
+	// edge for every implement-profile task in DependsOn, atomically inside the same
+	// one-lock/one-semantic-commit graph contract as the task row and depends_on edges.
+	// It is DEFAULT-OFF and set only by Store.RequestTask for a coordinator-created
+	// profile=review task, so direct-CreateTask fixtures (all test scaffolding and the
+	// scheduler's own ensureReview path) stay byte-identical. The verifies INSERTs never
+	// enter the depends_on acyclicity prospective list (verifies bypass the DAG guard by
+	// relation, mirroring AddEdge's non-depends_on branch).
+	AttachReviewVerifies bool
 }
 
 func profileKnown(p string) bool {
@@ -1152,6 +1161,25 @@ func (s *Store) CreateTask(o CreateTaskOptions) (Row, bool, error) {
 		}
 		for _, d := range deps {
 			stmts = append(stmts, fmt.Sprintf("INSERT IGNORE INTO task_edges (from_task_id,to_task_id,collection_id,relation,created_at) VALUES (%s,%s,%s,'depends_on',%s)", SQLLiteral(d), SQLLiteral(taskID), SQLLiteral(o.CollectionID), SQLLiteral(now)))
+		}
+		// Creation-time verifies attachment (DEC-B): when a coordinator requests a review
+		// whose dependency set includes implementations, attach each implement->review
+		// verifies carry edge in the SAME semantic commit, so the coverage rule sees the
+		// review the moment the task row lands and the daemon heal sweep is never needed.
+		// Additive INSERT IGNOREs only (idempotent against a supersede re-run that already
+		// copied the edge), never added to the depends_on acyclicity prospective list above.
+		if o.AttachReviewVerifies && o.Profile == "review" && len(deps) > 0 {
+			quoted := make([]string, 0, len(deps))
+			for _, d := range deps {
+				quoted = append(quoted, SQLLiteral(d))
+			}
+			implDeps, er := s.queryLocked("SELECT id FROM tasks WHERE collection_id=" + SQLLiteral(o.CollectionID) + " AND profile='implement' AND id IN (" + strings.Join(quoted, ",") + ")")
+			if er != nil {
+				return er
+			}
+			for _, r := range implDeps {
+				stmts = append(stmts, fmt.Sprintf("INSERT IGNORE INTO task_edges (from_task_id,to_task_id,collection_id,relation,created_at) VALUES (%s,%s,%s,'verifies',%s)", SQLLiteral(S(r, "id")), SQLLiteral(taskID), SQLLiteral(o.CollectionID), SQLLiteral(now)))
+			}
 		}
 		if o.SpawnedByTaskID != "" {
 			stmts = append(stmts, fmt.Sprintf("INSERT IGNORE INTO task_edges (from_task_id,to_task_id,collection_id,relation,created_at) VALUES (%s,%s,%s,'spawned_by',%s)", SQLLiteral(o.SpawnedByTaskID), SQLLiteral(taskID), SQLLiteral(o.CollectionID), SQLLiteral(now)))
@@ -1606,7 +1634,20 @@ func (s *Store) AddDependency(tid, depID string) error {
 	if S(t, "collection_id") != S(d, "collection_id") {
 		return errors.New("dependencies must belong to the same collection in the current release")
 	}
-	return s.AddEdge(depID, tid, S(t, "collection_id"), "depends_on")
+	if err := s.AddEdge(depID, tid, S(t, "collection_id"), "depends_on"); err != nil {
+		return err
+	}
+	// A coordinator adding a review->implement dependency through the graph-mutation path
+	// must land the verifies carry edge too, so the coverage rule never sees a depends_on-only
+	// planned review. Additive/idempotent; verifies bypasses the DAG guard by relation. Only
+	// the review-dependent/implement-prerequisite pair matches, so the scheduler's plan_review
+	// callers (dependent is never a plain review) are untouched.
+	if S(t, "profile") == "review" && S(d, "profile") == "implement" {
+		if err := s.AddEdge(depID, tid, S(t, "collection_id"), "verifies"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (s *Store) RemoveDependency(tid, depID string) error {
 	t, err := s.GetTask(tid)
@@ -2197,7 +2238,7 @@ func (s *Store) RequestTask(callerID string, o RequestTaskOptions) (Row, bool, e
 		}
 		_ = s.Event(S(caller, "project_id"), S(caller, "collection_id"), callerID, "", "PLAN_REVIEW_REUSED", Row{"plan_review_task_id": S(task, "id"), "reason": "single-flight final plan-review gate"})
 	} else {
-		task, created, err = s.CreateTask(CreateTaskOptions{ProjectID: S(caller, "project_id"), CollectionID: S(caller, "collection_id"), Profile: o.Profile, Title: o.Title, Objective: o.Objective, Reason: o.Reason, ParentTaskID: callerID, RequestedByTaskID: callerID, DependsOn: deps, WorkspaceMode: o.WorkspaceMode, BaseCommit: o.BaseCommit, Depth: depth, AllowDedupe: true, SpawnedByTaskID: callerID, BlockingCallerTaskID: func() string {
+		task, created, err = s.CreateTask(CreateTaskOptions{ProjectID: S(caller, "project_id"), CollectionID: S(caller, "collection_id"), Profile: o.Profile, Title: o.Title, Objective: o.Objective, Reason: o.Reason, ParentTaskID: callerID, RequestedByTaskID: callerID, DependsOn: deps, WorkspaceMode: o.WorkspaceMode, BaseCommit: o.BaseCommit, Depth: depth, AllowDedupe: true, SpawnedByTaskID: callerID, AttachReviewVerifies: o.Profile == "review", BlockingCallerTaskID: func() string {
 			if effective {
 				return callerID
 			}
