@@ -480,7 +480,9 @@ Behaviour and guarantees:
    `TASK_FAILED`, `PLAN_REVIEW_CYCLE_REPAIRED`, `PLAN_REVIEW_REPAIR_CREATED`,
    `LEGACY_DEPENDENCY_CYCLE_REPAIRED`, `PLANNED_REVIEW_CARRIED` (a passing
    coordinator-planned review's coverage-carry heal), `ESCALATION_EXHAUSTED`
-   (the terminal collection-block escalation cap); at `info`: `COLLECTION_COMPLETE`,
+   (the terminal collection-block escalation cap), `ESCALATION_FANOUT_TRUNCATED`
+   (an escalation-hatch fan-out capped per caller, names the caller and the
+   dropped question count); at `info`: `COLLECTION_COMPLETE`,
   `COLLECTION_ACCEPTED`, `COLLECTION_PR_RECORDED`, `COLLECTION_PR_UPDATED`,
   `COLLECTION_REVISION_SATISFIED`, `COLLECTION_ENTRYPOINT_RECOVERED`,
   `TASK_COMPLETE`, `TASK_INTEGRATED`, `TASK_SUPERSEDED`,
