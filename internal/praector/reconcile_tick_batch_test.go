@@ -269,8 +269,15 @@ func TestReconcileTickReadCountDropsOnSweepSkippedTicks(t *testing.T) {
 	// The documented pre-Phase-3.6 idle shape measured 33 dolt sql per collection per tick for
 	// a two-task idle RUNNING collection; the same-shape guard is that a cooled tick stays well
 	// under a third of that (it must not silently regress to per-query reads).
-	if skippedTick >= 22 {
-		t.Fatalf("a sweep-skipped reconcile tick must stay under 22 dolt sql reads, got %d", skippedTick)
+	//
+	// Integration branches: with COL-3ee125d35b merged, the escalation-hatch fan-out core adds
+	// one ListEdges read per twin pass (per-caller identity/supersede existence, scheduler.go
+	// enforceEscalationHatch) and reconcileCollection invokes both twins per tick, moving a
+	// cooled tick from ~19 to ~25 reads on this fixture. The Phase 4 enforce* row-ification
+	// (docs/PERFORMANCE.md) is the documented path to reclaim these reads onto the tick
+	// snapshot; until then this floor is 26 and still well under the 33 pre-batching shape.
+	if skippedTick >= 26 {
+		t.Fatalf("a sweep-skipped reconcile tick must stay under 26 dolt sql reads, got %d", skippedTick)
 	}
 }
 
