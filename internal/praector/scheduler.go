@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -340,7 +341,116 @@ func researchRequestQuestion(v any) string {
 	return ""
 }
 
+// escalationHatchFanoutCap bounds the total number of LIVE (non-terminal) escalation-hatch
+// children one WAITING caller may have in flight, shared by BOTH the RESEARCH and EXPLORE
+// enforce* twins. A reconcile pass stages at most (cap - live) NEW children for a caller;
+// cap-dropped questions stay in the persisted result and drain on a later pass once a staged
+// child reaches terminal and frees a slot. reconcileCollection invokes each twin TWICE per
+// tick, so bounding TOTAL LIVE (not newly-staged-per-invocation) keeps a single tick within
+// cap and makes the second invocation stage zero once the first has filled it. Like
+// stuckFloorRefusalThreshold / collectionEscalationRoundCap it is an internal constant by
+// design: no config knob, CLI flag, or schema column (DEC-9777cb9f95 / DEC-cb64ed2646).
+const escalationHatchFanoutCap = 3
+
+// escalationFanoutTruncatedEvent is the distinct, auditable event naming a caller whose
+// fan-out was capped this pass (task_id carries the caller). It is registered at "warning"
+// in the mcp_sse.go eventLevel map and listed in docs/OPERATIONS.md's emitted-event set.
+const escalationFanoutTruncatedEvent = "ESCALATION_FANOUT_TRUNCATED"
+
+// escalationHatchIdentity is the SINGLE named content identity of one escalation-hatch
+// child, consumed by BOTH enforce* twins (never inline per-twin hashing). It is the existing
+// DedupeKey primitive (crypto-sha256-of-NormalizeText) over the child profile plus the child
+// objective. Because the hatch objective template embeds the caller profile, the caller id,
+// and the normalized question, identity is exactly per-(caller, question) content identity
+// and equals the child row's persisted dedupe_key, so a per-question existence check needs no
+// new column (MUST NOT: schema migration). It MUST NOT be derived from hash/maphash or Go's
+// built-in map-key hash, which are process-local and would pass every same-process test while
+// silently breaking crash-restart and tick idempotency (research c-maphash-not-persistable /
+// c-maphash-must-not). Callers compute it from the exact objective string they pass to
+// CreateTask, so helper and persisted identity cannot drift.
+func escalationHatchIdentity(childProfile, objective string) string {
+	return DedupeKey(childProfile, objective)
+}
+
+// escalationHatchCandidate is one distinct normalized question and the deterministic child
+// objective + content identity that the twin would use to materialize it.
+type escalationHatchCandidate struct {
+	identity  string
+	objective string
+	question  string
+}
+
+// escalationHatchSpec is the static per-twin shape of the shared escalation-hatch fan-out
+// core. The two enforce* twins differ only in these fields (child profile, result key, event
+// name, title/reason prefixes, the empty-question fallback, whether the CurrentExternalResearch
+// capability gate applies, and the byte-identical child objective template), so the whole
+// fan-out/barrier/cap/identity algorithm lives in ONE place and cannot drift between twins.
+type escalationHatchSpec struct {
+	childProfile       string
+	resultKey          string
+	eventType          string
+	titlePrefix        string
+	reasonPrefix       string
+	emptyFallback      string
+	capabilityGated    bool
+	includeConformance bool
+	objective          func(callerProfile, callerID, q string) string
+}
+
+// enforceResearchRequests materializes EVERY distinct question a WAITING critic/review/
+// plan_review/advise caller submitted under research_required as its own blocking research
+// child (bounded fan-out), not only the first. It is a thin projection of the shared
+// enforceEscalationHatch core carrying the research twin's deltas, including the fail-closed
+// CurrentExternalResearch capability gate evaluated exactly once per caller before any child.
 func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
+	return s.enforceEscalationHatch(collectionID, escalationHatchSpec{
+		childProfile:       "research",
+		resultKey:          "research_required",
+		eventType:          "RESEARCH_REQUIRED",
+		titlePrefix:        "Research requested by ",
+		reasonPrefix:       "Structured RESEARCH_REQUIRED escalation from ",
+		emptyFallback:      "Resolve the externally-verifiable uncertainty identified by the requesting task.",
+		capabilityGated:    true,
+		includeConformance: true,
+		objective: func(callerProfile, callerID, q string) string {
+			return fmt.Sprintf("Resolve this bounded fresh external research question before %s %s resumes: %s Use current authoritative retrieval rather than model memory. Return structured as_of, sources, claims, verification_oracles, risks, unresolved, summary. Each source must include id, authority, authority_level, reference, and version/publication_date when available; authority_level must be one of official_specification, official_standard, official_release_notes, official_sdk, first_party, vendor_documentation, secondary, community. Each claim must have a stable id, reference one source id, and include claim, authority, normative_level, planner_directive, directive_effect, confidence. Any legacy top-level planner_directives must exactly match structured claim planner_directives. Classify verification oracles and surface contradictions explicitly.", callerProfile, callerID, q)
+		},
+	})
+}
+
+// enforceExploreRequests is the repository-internal EXPLORE twin of enforceResearchRequests:
+// the same per-question fan-out through the shared core, with the intentional delta that it
+// has NO capability gate (local read-only discovery is always available).
+func (s *Scheduler) enforceExploreRequests(collectionID string) (bool, error) {
+	return s.enforceEscalationHatch(collectionID, escalationHatchSpec{
+		childProfile:  "explore",
+		resultKey:     "explore_required",
+		eventType:     "EXPLORE_REQUIRED",
+		titlePrefix:   "Explore requested by ",
+		reasonPrefix:  "Structured EXPLORE_REQUIRED escalation from ",
+		emptyFallback: "Resolve the repository-internal uncertainty identified by the requesting task.",
+		objective: func(callerProfile, callerID, q string) string {
+			return fmt.Sprintf("Answer this bounded question using read-only discovery of the repository only, before %s %s resumes: %s Do not perform external retrieval; the answer must come from the current working tree. Trace what depends on the relevant targets across every medium, establish negative findings with exact commands and scope, and report concrete paths, symbols, tests, configuration, and docs. Return structured summary, findings, evidence, assumptions, risks, and unresolved.", callerProfile, callerID, q)
+		},
+	})
+}
+
+// enforceEscalationHatch is the durable fan-out core shared by both escalation twins. For each
+// eligible WAITING caller it materializes every DISTINCT question (deduplicated by content
+// identity within the result array, after the empty-question fallback) as an individual blocking
+// child carrying the existing child-to-caller depends_on barrier via BlockingCallerTaskID, capped
+// at escalationHatchFanoutCap LIVE children per caller. It is a pure function of durable state:
+// questions that already have a hatch child (matched caller-scoped by identity, including
+// COMPLETE/FAILED/SUPERSEDED, excluding only CANCELLED) are never re-staged, so a daemon restart
+// mid-fan-out stages only the missing children and a reordered or partially-repeated re-submission
+// across attempts creates nothing. Selection and cap truncation are driven by the result array
+// order and a lexicographic identity sort, never Go map iteration, so the staged/dropped set is
+// reproducible across ticks and restarts. A single-question result is byte-identical to the
+// historical one-child path (same objective/title/reason template, capability gate, Depth, and
+// retry-then-coordinator-attention failure path). The resume barrier itself is REUSED, never
+// rebuilt: N children release the WAITING caller only when every one reaches COMPLETE
+// (RefreshWaitingTasks's COUNT(non-COMPLETE depends_on)==0), and a FAILED child keeps it closed.
+func (s *Scheduler) enforceEscalationHatch(collectionID string, h escalationHatchSpec) (bool, error) {
 	tasks, err := s.Store.ListTasks(collectionID)
 	if err != nil {
 		return false, err
@@ -349,7 +459,14 @@ func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	policy := effectivePlanningPolicy(collection)
+	var policy PlanningPolicy
+	if h.includeConformance {
+		policy = effectivePlanningPolicy(collection)
+	}
+	edges, err := s.Store.ListEdges(collectionID)
+	if err != nil {
+		return false, err
+	}
 	changed := false
 	for _, caller := range tasks {
 		if S(caller, "status") != TaskWaiting {
@@ -359,87 +476,149 @@ func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
 		if profile != "critic" && profile != "review" && profile != "plan_review" && profile != "advise" {
 			continue
 		}
-		requests := Slice(M(caller, "result"), "research_required")
+		requests := Slice(M(caller, "result"), h.resultKey)
 		if len(requests) == 0 {
 			continue
 		}
-		existing := Row(nil)
-		for i := len(tasks) - 1; i >= 0; i-- {
-			if S(tasks[i], "profile") == "research" && S(tasks[i], "requested_by_task_id") == S(caller, "id") && S(tasks[i], "status") != TaskCancelled && S(tasks[i], "status") != TaskSuperseded {
-				existing = tasks[i]
-				break
+		callerID := S(caller, "id")
+		// Scan the result array in order, apply the empty-question fallback, and drop questions
+		// whose identity already appears (in-array duplicates and the empty-collapse case). The
+		// map is membership-only; iteration order comes from the slice, then a stable lexicographic
+		// identity sort makes the cap cut reproducible under reordering/shuffling.
+		seen := map[string]bool{}
+		candidates := []escalationHatchCandidate{}
+		for _, req := range requests {
+			q := researchRequestQuestion(req)
+			if q == "" {
+				q = h.emptyFallback
 			}
+			objective := h.objective(profile, callerID, q)
+			id := escalationHatchIdentity(h.childProfile, objective)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			candidates = append(candidates, escalationHatchCandidate{identity: id, objective: objective, question: q})
 		}
-		if existing != nil {
-			continue
+		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].identity < candidates[j].identity })
+		materialized, live := s.escalationHatchCallerSet(h.childProfile, callerID, tasks, edges)
+		staged, dropped := 0, 0
+		gateChecked := false
+		for _, c := range candidates {
+			if materialized[c.identity] {
+				continue
+			}
+			if live+staged >= escalationHatchFanoutCap {
+				dropped++
+				continue
+			}
+			if h.capabilityGated && !gateChecked {
+				gateChecked = true
+				projectRow, e := s.Store.GetProject(S(collection, "project_id"))
+				if e != nil {
+					return changed, e
+				}
+				if !ProjectConfigFromRow(projectRow).Capabilities.CurrentExternalResearch {
+					return changed, &ResearchCapabilityError{CollectionID: collectionID}
+				}
+			}
+			_, _, e := s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: h.childProfile, Title: h.titlePrefix + callerID, Objective: c.objective, Reason: h.reasonPrefix + profile, ParentTaskID: callerID, RequestedByTaskID: callerID, WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: callerID, BlockingCallerTaskID: callerID})
+			if e != nil {
+				return changed, e
+			}
+			materialized[c.identity] = true
+			if h.includeConformance {
+				_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", h.eventType, Row{"requesting_profile": profile, "question": c.question, "external_conformance_required": policy.ExternalConformanceRequired})
+			} else {
+				_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", h.eventType, Row{"requesting_profile": profile, "question": c.question})
+			}
+			staged++
+			changed = true
 		}
-		projectRow, e := s.Store.GetProject(S(collection, "project_id"))
-		if e != nil {
-			return false, e
+		if dropped > 0 {
+			_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", escalationFanoutTruncatedEvent, Row{"requesting_profile": profile, "child_profile": h.childProfile, "dropped": dropped})
 		}
-		if !ProjectConfigFromRow(projectRow).Capabilities.CurrentExternalResearch {
-			return changed, &ResearchCapabilityError{CollectionID: collectionID}
-		}
-		q := researchRequestQuestion(requests[0])
-		if q == "" {
-			q = "Resolve the externally-verifiable uncertainty identified by the requesting task."
-		}
-		objective := fmt.Sprintf("Resolve this bounded fresh external research question before %s %s resumes: %s Use current authoritative retrieval rather than model memory. Return structured as_of, sources, claims, verification_oracles, risks, unresolved, summary. Each source must include id, authority, authority_level, reference, and version/publication_date when available; authority_level must be one of official_specification, official_standard, official_release_notes, official_sdk, first_party, vendor_documentation, secondary, community. Each claim must have a stable id, reference one source id, and include claim, authority, normative_level, planner_directive, directive_effect, confidence. Any legacy top-level planner_directives must exactly match structured claim planner_directives. Classify verification oracles and surface contradictions explicitly.", profile, S(caller, "id"), q)
-		_, _, e = s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: "research", Title: "Research requested by " + S(caller, "id"), Objective: objective, Reason: "Structured RESEARCH_REQUIRED escalation from " + profile, ParentTaskID: S(caller, "id"), RequestedByTaskID: S(caller, "id"), WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: S(caller, "id"), BlockingCallerTaskID: S(caller, "id")})
-		if e != nil {
-			return changed, e
-		}
-		_ = s.Store.Event(S(collection, "project_id"), collectionID, S(caller, "id"), "", "RESEARCH_REQUIRED", Row{"requesting_profile": profile, "question": q, "external_conformance_required": policy.ExternalConformanceRequired})
-		changed = true
 	}
 	return changed, nil
 }
 
-func (s *Scheduler) enforceExploreRequests(collectionID string) (bool, error) {
-	tasks, err := s.Store.ListTasks(collectionID)
-	if err != nil {
-		return false, err
+// escalationHatchCallerSet returns, for one caller and one hatch child profile, the set of
+// per-question content identities already materialized on disk and the count of LIVE (non-
+// terminal) hatch children the caller currently has. Existence is caller-scoped (profile +
+// requested_by_task_id == caller) so a hatch child never collides with the deterministic
+// planning-policy explore/research preflight, and COMPLETE children count as materialized (no
+// re-staging after completion). Per DEC-fdbe674e3c a FAILED or SUPERSEDED child also counts as
+// materialized (excluding only CANCELLED), and a SUPERSEDED child additionally contributes the
+// identities of its surviving descendants reached through the bounded superseded_by walk
+// (supersedeWalkBound, matching the supersededCurrentImplements convention) so a superseded
+// hatch child never re-stages an already-answered question nor re-blocks a resumed caller.
+func (s *Scheduler) escalationHatchCallerSet(childProfile, callerID string, tasks Rows, edges Rows) (map[string]bool, int) {
+	materialized := map[string]bool{}
+	live := 0
+	counted := map[string]bool{}
+	var superseded []string
+	for _, t := range tasks {
+		if S(t, "profile") != childProfile || S(t, "requested_by_task_id") != callerID {
+			continue
+		}
+		// A CANCELLED child frees its question for a fresh staging attempt (DEC-fdbe674e3c:
+		// the already-materialized set excludes ONLY CANCELLED).
+		if S(t, "status") == TaskCancelled {
+			continue
+		}
+		id := S(t, "id")
+		if id == "" || counted[id] {
+			continue
+		}
+		counted[id] = true
+		materialized[escalationHatchIdentity(childProfile, S(t, "objective"))] = true
+		if TerminalTaskStatuses[S(t, "status")] {
+			if S(t, "status") == TaskSuperseded {
+				superseded = append(superseded, id)
+			}
+			continue
+		}
+		live++
 	}
-	collection, err := s.Store.GetCollection(collectionID)
-	if err != nil {
-		return false, err
+	// Bounded transitive superseded_by walk from any superseded hatch child: its replacement's
+	// question identity also counts as materialized so the fan-out never re-creates resolved work.
+	seen := map[string]bool{}
+	for _, id := range superseded {
+		seen[id] = true
 	}
-	changed := false
-	for _, caller := range tasks {
-		if S(caller, "status") != TaskWaiting {
-			continue
-		}
-		profile := S(caller, "profile")
-		if profile != "critic" && profile != "review" && profile != "plan_review" && profile != "advise" {
-			continue
-		}
-		requests := Slice(M(caller, "result"), "explore_required")
-		if len(requests) == 0 {
-			continue
-		}
-		existing := Row(nil)
-		for i := len(tasks) - 1; i >= 0; i-- {
-			if S(tasks[i], "profile") == "explore" && S(tasks[i], "requested_by_task_id") == S(caller, "id") && S(tasks[i], "status") != TaskCancelled && S(tasks[i], "status") != TaskSuperseded {
-				existing = tasks[i]
+	queue := append([]string{}, superseded...)
+	for len(queue) > 0 && len(seen) <= supersedeWalkBound {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, e := range edges {
+			if S(e, "relation") != "superseded_by" || S(e, "from_task_id") != cur {
+				continue
+			}
+			nxt := S(e, "to_task_id")
+			if nxt == "" || seen[nxt] {
+				continue
+			}
+			seen[nxt] = true
+			queue = append(queue, nxt)
+			for _, t := range tasks {
+				if S(t, "id") != nxt {
+					continue
+				}
+				if !counted[nxt] {
+					counted[nxt] = true
+					materialized[escalationHatchIdentity(S(t, "profile"), S(t, "objective"))] = true
+					if S(t, "profile") == childProfile && S(t, "requested_by_task_id") == callerID && !TerminalTaskStatuses[S(t, "status")] {
+						live++
+					}
+				}
+				break
+			}
+			if len(seen) > supersedeWalkBound {
 				break
 			}
 		}
-		if existing != nil {
-			continue
-		}
-		q := researchRequestQuestion(requests[0])
-		if q == "" {
-			q = "Resolve the repository-internal uncertainty identified by the requesting task."
-		}
-		objective := fmt.Sprintf("Answer this bounded question using read-only discovery of the repository only, before %s %s resumes: %s Do not perform external retrieval; the answer must come from the current working tree. Trace what depends on the relevant targets across every medium, establish negative findings with exact commands and scope, and report concrete paths, symbols, tests, configuration, and docs. Return structured summary, findings, evidence, assumptions, risks, and unresolved.", profile, S(caller, "id"), q)
-		_, _, e := s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: "explore", Title: "Explore requested by " + S(caller, "id"), Objective: objective, Reason: "Structured EXPLORE_REQUIRED escalation from " + profile, ParentTaskID: S(caller, "id"), RequestedByTaskID: S(caller, "id"), WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: S(caller, "id"), BlockingCallerTaskID: S(caller, "id")})
-		if e != nil {
-			return changed, e
-		}
-		_ = s.Store.Event(S(collection, "project_id"), collectionID, S(caller, "id"), "", "EXPLORE_REQUIRED", Row{"requesting_profile": profile, "question": q})
-		changed = true
 	}
-	return changed, nil
+	return materialized, live
 }
 
 func (s *Scheduler) enforcePlanningPolicy(collectionID string) (bool, error) {
