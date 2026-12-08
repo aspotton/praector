@@ -285,10 +285,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # --verify-tag aborts unless the tag is already on the remote. -F sets
-          # the body to exactly the extracted CHANGELOG section; --generate-notes
-          # would replace it with API-generated notes, so it is NOT used. gh is
-          # preinstalled on the runner image: there is no install-gh step.
+          # --verify-tag aborts unless the tag is already on the remote (it is:
+          # the previous step pushed it, and a rejected push would have stopped
+          # here). -F sets the body to exactly the extracted CHANGELOG section.
+          # The auto-generated-notes option is deliberately not used, because it
+          # would replace that body, and gh needs no setup step because the
+          # runner image already ships it.
           gh release create "v${TARGET}" \
             --verify-tag \
             -F "$RUNNER_TEMP/release-notes.md" \

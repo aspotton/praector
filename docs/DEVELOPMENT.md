@@ -425,12 +425,16 @@ Do not reintroduce a manual "move the entries when publishing" commit — the au
 
 Two maintenance rules follow from these files:
 
-- **The smoke steps and build flags exist in three places.** The six `make smoke`
-  invocations and the `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` flags
-  appear in the `Makefile`, in the macOS/Windows legs of `ci.yml` (which cannot
-  call `make`, because GNU make is not preinstalled on `windows-latest`), and in
-  the release job's build. Editing one requires editing all three; a silent
-  divergence means CI is no longer exercising what the Makefile does.
+- **The smoke steps and build flags exist in two places.** The `Makefile` is
+  the canonical definition, and the macOS/Windows legs of `ci.yml` re-implement
+  the same six `make smoke` invocations plus the `CGO_ENABLED=0 go build
+  -trimpath -ldflags="-s -w"` flags directly, because GNU make is not
+  preinstalled on `windows-latest` and is not manifest-guaranteed on
+  `macos-latest`. That duplication is the only drift risk in this setup:
+  editing the `smoke` target or the build flags without editing `ci.yml` leaves
+  those two legs exercising something other than what the Makefile does. The
+  release job cannot drift, because it calls `make check`, `make build-all`, and
+  `make release-package` instead of repeating them.
 - **The workflow files are the only CI/release behavior.** Nothing in the Go
   code, CLI, or MCP surface knows about GitHub Actions, and no workflow may add
   a trigger that runs untrusted pull-request code (`pull_request_target`,

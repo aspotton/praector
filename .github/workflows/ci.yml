@@ -67,8 +67,10 @@ jobs:
       # `shell: bash` is what makes the /dev/null redirects work on Windows.
       #
       # Drift warning: the six invocations below and the CGO_ENABLED=0
-      # -trimpath -ldflags="-s -w" flags are a copy of the Makefile `smoke`
-      # target and of the release job's build flags. Edit all three together.
+      # -trimpath -ldflags="-s -w" flags are a literal copy of the Makefile
+      # `build` + `smoke` targets, which are the canonical definitions. This is
+      # the only second place they exist: the release job calls make directly
+      # and therefore cannot drift. Edit the Makefile and this step together.
       - name: Build host binary
         shell: bash
         run: |
