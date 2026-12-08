@@ -1,3 +1,3 @@
 package praector
 
-const Version = "0.2.7"
+const Version = "0.3.0"
