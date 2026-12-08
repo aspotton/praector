@@ -1,0 +1,308 @@
+# Manual Praector release: bump, build, package, push, publish — in this one
+# dispatched job, straight to main. There is deliberately no merge-triggered or
+# scheduled release automation and no tag-triggered publish workflow.
+#
+# GITHUB_TOKEN SELF-TRIGGER GOTCHA (load-bearing):
+#   Events created with the repository GITHUB_TOKEN do NOT start new workflow
+#   runs. So the `vX.Y.Z` tag created here never fires a `push.tags` workflow,
+#   and pushing the release commit to main never fires ci.yml. That is exactly
+#   why build + package + publish all live in this job, and why it runs
+#   `make check` itself: this run IS the CI for the bump commit. Do not split
+#   publish into a tag-triggered workflow, and do not "fix" a missing trigger by
+#   introducing a PAT.
+#
+# Credential exposure (documented, see also docs/OPERATIONS.md): actions/checkout
+# persists the write-capable GITHUB_TOKEN into the git config, so every step in
+# this job can technically push. The blast radius is limited where it matters:
+# GH_TOKEN is exported only to the publish step, and every earlier step performs
+# no repository mutation until the single commit/tag/push step near the end.
+# True per-step scoping would need a second job, which would also duplicate the
+# build; it is deferred rather than silently ignored.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump to apply when no explicit version is given"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+      version:
+        description: "Exact version to release (X.Y.Z). Wins over 'bump'. Leave empty to use 'bump'."
+        required: false
+        type: string
+        default: ""
+
+# Needed for both the commit/tag push and `gh release create`. No id-token,
+# packages or security-events scopes are requested anywhere.
+permissions:
+  contents: write
+
+# Serialize releases: two dispatches must never both push main. Never
+# cancel-in-progress here — a run killed mid-push is a half-published release.
+# The remote tag guard below is the complement, not a replacement, for this.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Dispatch inputs are reachable ONLY through env indirection, never as a
+      # `${{ github.event.inputs.* }}` / `${{ inputs.* }}` substitution inside a
+      # run block (script-injection defense).
+      INPUT_BUMP: ${{ inputs.bump }}
+      INPUT_VERSION: ${{ inputs.version }}
+      VERSION_FILE: internal/praector/version.go
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          # Default fetch-depth (1) fetches no tags, which is precisely why the
+          # re-run guard below queries the remote instead of `git tag`.
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Must match go.mod. Go 1.23 is past upstream security support and is
+          # not in the runner tool-cache, so setup-go downloads it.
+          go-version: "1.23"
+          cache: true
+
+      - name: Resolve target version
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          bump="${INPUT_BUMP:-}"
+          explicit="${INPUT_VERSION:-}"
+          case "$bump" in
+            patch|minor|major) ;;
+            *)
+              echo "::error::'bump' input must be patch, minor or major (got '$bump')"
+              exit 1
+              ;;
+          esac
+          current=$(awk -F'"' '/^const Version = / { print $2; exit }' "$VERSION_FILE")
+          if ! printf '%s' "$current" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::cannot read an X.Y.Z Version from $VERSION_FILE (got '$current')"
+            exit 1
+          fi
+          if [ -n "$explicit" ]; then
+            # A non-empty explicit value wins over the bump. Validate BEFORE any
+            # use so a malformed value fails the job before a single write.
+            if ! printf '%s' "$explicit" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::'version' input must be an exact X.Y.Z (got '$explicit')"
+              exit 1
+            fi
+            target="$explicit"
+            echo "Using explicit version input $target (current $current)"
+          else
+            major=${current%%.*}; rest=${current#*.}
+            minor=${rest%%.*};  patch=${rest#*.}
+            for part in "$major" "$minor" "$patch"; do
+              case "$part" in
+                ''|*[!0-9]*)
+                  echo "::error::cannot split $current into numeric major.minor.patch"
+                  exit 1
+                  ;;
+              esac
+            done
+            case "$bump" in
+              major) target=$((major + 1)).0.0 ;;
+              minor) target=$major.$((minor + 1)).0 ;;
+              patch) target=$major.$minor.$((patch + 1)) ;;
+            esac
+            echo "Bumping '$bump' from $current to $target"
+          fi
+          printf 'version=%s\n' "$target" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release target"
+            echo
+            echo "- current: \`$current\`"
+            echo "- target: \`$target\` (bump \`$bump\`, explicit override \`${INPUT_VERSION:-<empty>}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # A duplicate dispatch must be a no-op, never a double bump. Locally
+      # fetched tags cannot answer this (fetch-depth 1 fetches none), so every
+      # check below is a REMOTE query.
+      - name: Guard against a re-run or a partial previous push
+        shell: bash
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          if tag_line=$(git ls-remote --tags origin "refs/tags/v${TARGET}" | grep "refs/tags/v${TARGET}\$"); then
+            echo "::error::tag v${TARGET} already exists on origin (${tag_line}) — this release has already been cut. Nothing was written or pushed."
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin refs/heads/main
+
+          # Half-published previous release: main's tip is a "Release X" commit
+          # but tag vX never landed. This must be detected from the COMMIT SHAPE
+          # rather than from the computed target — after a partial push,
+          # version.go already reads X, so a bump dispatch computes X+1 and a
+          # target-matching guard alone would happily cut a second release and
+          # move X's changelog section under the wrong tag.
+          subject=$(git log -1 --format=%s FETCH_HEAD)
+          if printf '%s' "$subject" | grep -Eq '^Release [0-9]+\.[0-9]+\.[0-9]+$'; then
+            prev=${subject#Release }
+            if ! git ls-remote --tags origin "refs/tags/v${prev}" | grep -q "refs/tags/v${prev}\$"; then
+              echo "::error::origin/main's tip is 'Release ${prev}' but tag v${prev} does not exist on origin — a previous run pushed main and died before tagging. Refusing to re-bump: tag that commit and publish it manually (see docs/OPERATIONS.md)."
+              exit 1
+            fi
+            echo "origin/main's tip is a complete release ('Release ${prev}' with tag v${prev})"
+          fi
+
+          # Same state reached through a non-standard commit subject. Note the
+          # section requirement: internal/praector/version.go can legitimately
+          # already hold the target on the FIRST release (the shipped 0.2.7 work
+          # sits under "## Unreleased" with no header yet), and that state is a
+          # real pending release, not a half-published one. Only a CHANGELOG
+          # section that has already been renamed proves the bump landed.
+          remote_version=$(git show "FETCH_HEAD:$VERSION_FILE" | awk -F'"' '/^const Version = / { print $2; exit }')
+          if [ "$remote_version" = "$TARGET" ] && git show "FETCH_HEAD:CHANGELOG.md" \
+              | awk -v v="$TARGET" 'index($0, "## [" v "] - ") == 1 { found = 1 } END { exit !found }'; then
+            echo "::error::origin/main already sets Version to ${TARGET} and already has its CHANGELOG section, but tag v${TARGET} is missing. Recover manually (see docs/OPERATIONS.md); do not re-dispatch."
+            exit 1
+          fi
+
+          # A concurrent merge while this job was checking out would otherwise
+          # bump a stale base and produce a non-fast-forward push later.
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+            echo "::error::origin/main moved during this run ($(git rev-parse --short HEAD) != $(git rev-parse --short FETCH_HEAD)); refusing to bump a stale base. Re-dispatch."
+            exit 1
+          fi
+          echo "Guard passed: no v${TARGET} tag on origin, origin/main is not mid-release, and main is unchanged since checkout"
+
+      - name: Apply the bump to the working tree
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        # Working-tree only: this target never commits, tags, or touches go.mod.
+        run: make release-bump VERSION="$TARGET"
+
+      - name: make check (this is the CI for the bump commit)
+        run: make check
+
+      - name: Cross-build the release matrix
+        run: make build-all
+
+      - name: Package the release assets
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        run: make release-package VERSION="$TARGET"
+
+      - name: Verify the built binaries embed the tagged version
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          got=$(./dist/praector-linux-amd64 --version)
+          if [ "$got" != "praector $TARGET" ]; then
+            echo "::error::dist/praector-linux-amd64 --version printed '$got', expected 'praector $TARGET'"
+            exit 1
+          fi
+          echo "$got"
+          ls -1 dist/release
+          ( cd dist/release && sha256sum -c SHA256SUMS.txt )
+
+      # The release body is exactly this version's CHANGELOG section. Matching is
+      # positional and format-robust: history is a mix of new bracketed
+      # "## [X.Y.Z] - DATE" headers and older bare "## X.Y.Z" headers, so both
+      # spellings are accepted and the section runs to the next "^## " line.
+      - name: Extract this version's CHANGELOG section
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk -v want="$TARGET" '
+            BEGIN { bracketed = "## [" want "]"; bare = "## " want; started = 0 }
+            started && /^##/ { exit }
+            {
+              if (!started) {
+                if (substr($0, 1, length(bracketed)) == bracketed) {
+                  started = 1
+                } else if (substr($0, 1, length(bare)) == bare \
+                    && (length($0) == length(bare) || substr($0, length(bare) + 1, 1) ~ /[[:space:]]/)) {
+                  started = 1
+                } else {
+                  next
+                }
+              }
+              print
+            }
+            END { if (!started) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md" || {
+            echo "::error::CHANGELOG.md has no section for $TARGET"
+            exit 1
+          }
+          test -s "$RUNNER_TEMP/release-notes.md"
+          echo "Release notes: $(wc -l < "$RUNNER_TEMP/release-notes.md") line(s)"
+
+      # FINAL MUTATION. Everything above is local, so any earlier failure leaves
+      # main and all tags byte-untouched. A non-fast-forward push rejection
+      # aborts here, BEFORE any release is created.
+      - name: Commit, tag and push
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Explicit pathspec only — never `git add -A`. dist/ is gitignored,
+          # but the commit must contain exactly the two release files.
+          git add "$VERSION_FILE" CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "::error::release-bump staged nothing; refusing to push an empty release commit"
+            exit 1
+          fi
+          git commit -q -m "Release ${TARGET}"
+          git tag -a "v${TARGET}" -m "Release ${TARGET}"
+          # main first, then the tag: a rejected main push aborts with no tag
+          # and no release. If main lands but the tag push fails, the next run's
+          # guard detects that exact state and refuses to re-bump.
+          git push origin "HEAD:refs/heads/main"
+          git push origin "refs/tags/v${TARGET}"
+
+      # gh release create is non-atomic (draft, upload assets, publish), so a
+      # failure here leaves the tag and the release commit already on origin.
+      # Recovery is the same command run by hand; see docs/OPERATIONS.md.
+      - name: Publish the GitHub Release
+        env:
+          TARGET: ${{ steps.target.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --verify-tag aborts unless the tag is already on the remote. -F sets
+          # the body to exactly the extracted CHANGELOG section; --generate-notes
+          # would replace it with API-generated notes, so it is NOT used. gh is
+          # preinstalled on the runner image: there is no install-gh step.
+          gh release create "v${TARGET}" \
+            --verify-tag \
+            -F "$RUNNER_TEMP/release-notes.md" \
+            "dist/release/praector-${TARGET}-linux-amd64.tar.gz" \
+            "dist/release/praector-${TARGET}-linux-arm64.tar.gz" \
+            "dist/release/praector-${TARGET}-darwin-amd64.tar.gz" \
+            "dist/release/praector-${TARGET}-darwin-arm64.tar.gz" \
+            "dist/release/praector-${TARGET}-windows-amd64.zip" \
+            "dist/release/praector-${TARGET}-windows-arm64.zip" \
+            "dist/release/SHA256SUMS.txt" | tee "$RUNNER_TEMP/release-url.txt"
+          {
+            echo "### Published"
+            echo
+            echo "- tag: \`v${TARGET}\`"
+            echo "- release: $(cat "$RUNNER_TEMP/release-url.txt")"
+            echo "- assets: six per-platform archives + SHA256SUMS.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
