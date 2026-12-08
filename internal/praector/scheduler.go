@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,13 @@ type Scheduler struct {
 	quarantined         map[string]bool
 	reportedQuarantines map[string]bool
 	readySwept          map[string]time.Time
+	// recoverySwept rate-limits the cold recovery/repair sweeps (the planned-review
+	// carry heal, the repair-lineage carry backfill, and the stuck-floor observation
+	// twins) per collection, cloning readySwept's shape and semantics. It is consulted
+	// only at the reconcileCollection call site, never inside a sweep body, and the
+	// three sweeps share this ONE entry so they always run all-or-none in their
+	// documented order. See recoverySweepCooldown and docs/PERFORMANCE.md Phase 3.6.
+	recoverySwept map[string]time.Time
 }
 
 func NewScheduler(store *Store, cfg GlobalConfig, maxWorkers int) (*Scheduler, error) {
@@ -31,7 +39,7 @@ func NewScheduler(store *Store, cfg GlobalConfig, maxWorkers int) (*Scheduler, e
 	if err != nil {
 		return nil, err
 	}
-	return &Scheduler{Store: store, Cfg: cfg, Workspace: workspace, MaxWorkersOverride: maxWorkers, quarantined: map[string]bool{}, reportedQuarantines: map[string]bool{}, readySwept: map[string]time.Time{}}, nil
+	return &Scheduler{Store: store, Cfg: cfg, Workspace: workspace, MaxWorkersOverride: maxWorkers, quarantined: map[string]bool{}, reportedQuarantines: map[string]bool{}, readySwept: map[string]time.Time{}, recoverySwept: map[string]time.Time{}}, nil
 }
 
 func (s *Scheduler) ExclusiveScheduler() (*FileLock, error) {
@@ -340,7 +348,116 @@ func researchRequestQuestion(v any) string {
 	return ""
 }
 
+// escalationHatchFanoutCap bounds the total number of LIVE (non-terminal) escalation-hatch
+// children one WAITING caller may have in flight, shared by BOTH the RESEARCH and EXPLORE
+// enforce* twins. A reconcile pass stages at most (cap - live) NEW children for a caller;
+// cap-dropped questions stay in the persisted result and drain on a later pass once a staged
+// child reaches terminal and frees a slot. reconcileCollection invokes each twin TWICE per
+// tick, so bounding TOTAL LIVE (not newly-staged-per-invocation) keeps a single tick within
+// cap and makes the second invocation stage zero once the first has filled it. Like
+// stuckFloorRefusalThreshold / collectionEscalationRoundCap it is an internal constant by
+// design: no config knob, CLI flag, or schema column (DEC-9777cb9f95 / DEC-cb64ed2646).
+const escalationHatchFanoutCap = 3
+
+// escalationFanoutTruncatedEvent is the distinct, auditable event naming a caller whose
+// fan-out was capped this pass (task_id carries the caller). It is registered at "warning"
+// in the mcp_sse.go eventLevel map and listed in docs/OPERATIONS.md's emitted-event set.
+const escalationFanoutTruncatedEvent = "ESCALATION_FANOUT_TRUNCATED"
+
+// escalationHatchIdentity is the SINGLE named content identity of one escalation-hatch
+// child, consumed by BOTH enforce* twins (never inline per-twin hashing). It is the existing
+// DedupeKey primitive (crypto-sha256-of-NormalizeText) over the child profile plus the child
+// objective. Because the hatch objective template embeds the caller profile, the caller id,
+// and the normalized question, identity is exactly per-(caller, question) content identity
+// and equals the child row's persisted dedupe_key, so a per-question existence check needs no
+// new column (MUST NOT: schema migration). It MUST NOT be derived from hash/maphash or Go's
+// built-in map-key hash, which are process-local and would pass every same-process test while
+// silently breaking crash-restart and tick idempotency (research c-maphash-not-persistable /
+// c-maphash-must-not). Callers compute it from the exact objective string they pass to
+// CreateTask, so helper and persisted identity cannot drift.
+func escalationHatchIdentity(childProfile, objective string) string {
+	return DedupeKey(childProfile, objective)
+}
+
+// escalationHatchCandidate is one distinct normalized question and the deterministic child
+// objective + content identity that the twin would use to materialize it.
+type escalationHatchCandidate struct {
+	identity  string
+	objective string
+	question  string
+}
+
+// escalationHatchSpec is the static per-twin shape of the shared escalation-hatch fan-out
+// core. The two enforce* twins differ only in these fields (child profile, result key, event
+// name, title/reason prefixes, the empty-question fallback, whether the CurrentExternalResearch
+// capability gate applies, and the byte-identical child objective template), so the whole
+// fan-out/barrier/cap/identity algorithm lives in ONE place and cannot drift between twins.
+type escalationHatchSpec struct {
+	childProfile       string
+	resultKey          string
+	eventType          string
+	titlePrefix        string
+	reasonPrefix       string
+	emptyFallback      string
+	capabilityGated    bool
+	includeConformance bool
+	objective          func(callerProfile, callerID, q string) string
+}
+
+// enforceResearchRequests materializes EVERY distinct question a WAITING critic/review/
+// plan_review/advise caller submitted under research_required as its own blocking research
+// child (bounded fan-out), not only the first. It is a thin projection of the shared
+// enforceEscalationHatch core carrying the research twin's deltas, including the fail-closed
+// CurrentExternalResearch capability gate evaluated exactly once per caller before any child.
 func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
+	return s.enforceEscalationHatch(collectionID, escalationHatchSpec{
+		childProfile:       "research",
+		resultKey:          "research_required",
+		eventType:          "RESEARCH_REQUIRED",
+		titlePrefix:        "Research requested by ",
+		reasonPrefix:       "Structured RESEARCH_REQUIRED escalation from ",
+		emptyFallback:      "Resolve the externally-verifiable uncertainty identified by the requesting task.",
+		capabilityGated:    true,
+		includeConformance: true,
+		objective: func(callerProfile, callerID, q string) string {
+			return fmt.Sprintf("Resolve this bounded fresh external research question before %s %s resumes: %s Use current authoritative retrieval rather than model memory. Return structured as_of, sources, claims, verification_oracles, risks, unresolved, summary. Each source must include id, authority, authority_level, reference, and version/publication_date when available; authority_level must be one of official_specification, official_standard, official_release_notes, official_sdk, first_party, vendor_documentation, secondary, community. Each claim must have a stable id, reference one source id, and include claim, authority, normative_level, planner_directive, directive_effect, confidence. Any legacy top-level planner_directives must exactly match structured claim planner_directives. Classify verification oracles and surface contradictions explicitly.", callerProfile, callerID, q)
+		},
+	})
+}
+
+// enforceExploreRequests is the repository-internal EXPLORE twin of enforceResearchRequests:
+// the same per-question fan-out through the shared core, with the intentional delta that it
+// has NO capability gate (local read-only discovery is always available).
+func (s *Scheduler) enforceExploreRequests(collectionID string) (bool, error) {
+	return s.enforceEscalationHatch(collectionID, escalationHatchSpec{
+		childProfile:  "explore",
+		resultKey:     "explore_required",
+		eventType:     "EXPLORE_REQUIRED",
+		titlePrefix:   "Explore requested by ",
+		reasonPrefix:  "Structured EXPLORE_REQUIRED escalation from ",
+		emptyFallback: "Resolve the repository-internal uncertainty identified by the requesting task.",
+		objective: func(callerProfile, callerID, q string) string {
+			return fmt.Sprintf("Answer this bounded question using read-only discovery of the repository only, before %s %s resumes: %s Do not perform external retrieval; the answer must come from the current working tree. Trace what depends on the relevant targets across every medium, establish negative findings with exact commands and scope, and report concrete paths, symbols, tests, configuration, and docs. Return structured summary, findings, evidence, assumptions, risks, and unresolved.", callerProfile, callerID, q)
+		},
+	})
+}
+
+// enforceEscalationHatch is the durable fan-out core shared by both escalation twins. For each
+// eligible WAITING caller it materializes every DISTINCT question (deduplicated by content
+// identity within the result array, after the empty-question fallback) as an individual blocking
+// child carrying the existing child-to-caller depends_on barrier via BlockingCallerTaskID, capped
+// at escalationHatchFanoutCap LIVE children per caller. It is a pure function of durable state:
+// questions that already have a hatch child (matched caller-scoped by identity, including
+// COMPLETE/FAILED/SUPERSEDED, excluding only CANCELLED) are never re-staged, so a daemon restart
+// mid-fan-out stages only the missing children and a reordered or partially-repeated re-submission
+// across attempts creates nothing. Selection and cap truncation are driven by the result array
+// order and a lexicographic identity sort, never Go map iteration, so the staged/dropped set is
+// reproducible across ticks and restarts. A single-question result is byte-identical to the
+// historical one-child path (same objective/title/reason template, capability gate, Depth, and
+// retry-then-coordinator-attention failure path). The resume barrier itself is REUSED, never
+// rebuilt: N children release the WAITING caller only when every one reaches COMPLETE
+// (RefreshWaitingTasks's COUNT(non-COMPLETE depends_on)==0), and a FAILED child keeps it closed.
+func (s *Scheduler) enforceEscalationHatch(collectionID string, h escalationHatchSpec) (bool, error) {
 	tasks, err := s.Store.ListTasks(collectionID)
 	if err != nil {
 		return false, err
@@ -349,7 +466,14 @@ func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	policy := effectivePlanningPolicy(collection)
+	var policy PlanningPolicy
+	if h.includeConformance {
+		policy = effectivePlanningPolicy(collection)
+	}
+	edges, err := s.Store.ListEdges(collectionID)
+	if err != nil {
+		return false, err
+	}
 	changed := false
 	for _, caller := range tasks {
 		if S(caller, "status") != TaskWaiting {
@@ -359,87 +483,149 @@ func (s *Scheduler) enforceResearchRequests(collectionID string) (bool, error) {
 		if profile != "critic" && profile != "review" && profile != "plan_review" && profile != "advise" {
 			continue
 		}
-		requests := Slice(M(caller, "result"), "research_required")
+		requests := Slice(M(caller, "result"), h.resultKey)
 		if len(requests) == 0 {
 			continue
 		}
-		existing := Row(nil)
-		for i := len(tasks) - 1; i >= 0; i-- {
-			if S(tasks[i], "profile") == "research" && S(tasks[i], "requested_by_task_id") == S(caller, "id") && S(tasks[i], "status") != TaskCancelled && S(tasks[i], "status") != TaskSuperseded {
-				existing = tasks[i]
-				break
+		callerID := S(caller, "id")
+		// Scan the result array in order, apply the empty-question fallback, and drop questions
+		// whose identity already appears (in-array duplicates and the empty-collapse case). The
+		// map is membership-only; iteration order comes from the slice, then a stable lexicographic
+		// identity sort makes the cap cut reproducible under reordering/shuffling.
+		seen := map[string]bool{}
+		candidates := []escalationHatchCandidate{}
+		for _, req := range requests {
+			q := researchRequestQuestion(req)
+			if q == "" {
+				q = h.emptyFallback
 			}
+			objective := h.objective(profile, callerID, q)
+			id := escalationHatchIdentity(h.childProfile, objective)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			candidates = append(candidates, escalationHatchCandidate{identity: id, objective: objective, question: q})
 		}
-		if existing != nil {
-			continue
+		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].identity < candidates[j].identity })
+		materialized, live := s.escalationHatchCallerSet(h.childProfile, callerID, tasks, edges)
+		staged, dropped := 0, 0
+		gateChecked := false
+		for _, c := range candidates {
+			if materialized[c.identity] {
+				continue
+			}
+			if live+staged >= escalationHatchFanoutCap {
+				dropped++
+				continue
+			}
+			if h.capabilityGated && !gateChecked {
+				gateChecked = true
+				projectRow, e := s.Store.GetProject(S(collection, "project_id"))
+				if e != nil {
+					return changed, e
+				}
+				if !ProjectConfigFromRow(projectRow).Capabilities.CurrentExternalResearch {
+					return changed, &ResearchCapabilityError{CollectionID: collectionID}
+				}
+			}
+			_, _, e := s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: h.childProfile, Title: h.titlePrefix + callerID, Objective: c.objective, Reason: h.reasonPrefix + profile, ParentTaskID: callerID, RequestedByTaskID: callerID, WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: callerID, BlockingCallerTaskID: callerID})
+			if e != nil {
+				return changed, e
+			}
+			materialized[c.identity] = true
+			if h.includeConformance {
+				_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", h.eventType, Row{"requesting_profile": profile, "question": c.question, "external_conformance_required": policy.ExternalConformanceRequired})
+			} else {
+				_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", h.eventType, Row{"requesting_profile": profile, "question": c.question})
+			}
+			staged++
+			changed = true
 		}
-		projectRow, e := s.Store.GetProject(S(collection, "project_id"))
-		if e != nil {
-			return false, e
+		if dropped > 0 {
+			_ = s.Store.Event(S(collection, "project_id"), collectionID, callerID, "", escalationFanoutTruncatedEvent, Row{"requesting_profile": profile, "child_profile": h.childProfile, "dropped": dropped})
 		}
-		if !ProjectConfigFromRow(projectRow).Capabilities.CurrentExternalResearch {
-			return changed, &ResearchCapabilityError{CollectionID: collectionID}
-		}
-		q := researchRequestQuestion(requests[0])
-		if q == "" {
-			q = "Resolve the externally-verifiable uncertainty identified by the requesting task."
-		}
-		objective := fmt.Sprintf("Resolve this bounded fresh external research question before %s %s resumes: %s Use current authoritative retrieval rather than model memory. Return structured as_of, sources, claims, verification_oracles, risks, unresolved, summary. Each source must include id, authority, authority_level, reference, and version/publication_date when available; authority_level must be one of official_specification, official_standard, official_release_notes, official_sdk, first_party, vendor_documentation, secondary, community. Each claim must have a stable id, reference one source id, and include claim, authority, normative_level, planner_directive, directive_effect, confidence. Any legacy top-level planner_directives must exactly match structured claim planner_directives. Classify verification oracles and surface contradictions explicitly.", profile, S(caller, "id"), q)
-		_, _, e = s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: "research", Title: "Research requested by " + S(caller, "id"), Objective: objective, Reason: "Structured RESEARCH_REQUIRED escalation from " + profile, ParentTaskID: S(caller, "id"), RequestedByTaskID: S(caller, "id"), WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: S(caller, "id"), BlockingCallerTaskID: S(caller, "id")})
-		if e != nil {
-			return changed, e
-		}
-		_ = s.Store.Event(S(collection, "project_id"), collectionID, S(caller, "id"), "", "RESEARCH_REQUIRED", Row{"requesting_profile": profile, "question": q, "external_conformance_required": policy.ExternalConformanceRequired})
-		changed = true
 	}
 	return changed, nil
 }
 
-func (s *Scheduler) enforceExploreRequests(collectionID string) (bool, error) {
-	tasks, err := s.Store.ListTasks(collectionID)
-	if err != nil {
-		return false, err
+// escalationHatchCallerSet returns, for one caller and one hatch child profile, the set of
+// per-question content identities already materialized on disk and the count of LIVE (non-
+// terminal) hatch children the caller currently has. Existence is caller-scoped (profile +
+// requested_by_task_id == caller) so a hatch child never collides with the deterministic
+// planning-policy explore/research preflight, and COMPLETE children count as materialized (no
+// re-staging after completion). Per DEC-fdbe674e3c a FAILED or SUPERSEDED child also counts as
+// materialized (excluding only CANCELLED), and a SUPERSEDED child additionally contributes the
+// identities of its surviving descendants reached through the bounded superseded_by walk
+// (supersedeWalkBound, matching the supersededCurrentImplements convention) so a superseded
+// hatch child never re-stages an already-answered question nor re-blocks a resumed caller.
+func (s *Scheduler) escalationHatchCallerSet(childProfile, callerID string, tasks Rows, edges Rows) (map[string]bool, int) {
+	materialized := map[string]bool{}
+	live := 0
+	counted := map[string]bool{}
+	var superseded []string
+	for _, t := range tasks {
+		if S(t, "profile") != childProfile || S(t, "requested_by_task_id") != callerID {
+			continue
+		}
+		// A CANCELLED child frees its question for a fresh staging attempt (DEC-fdbe674e3c:
+		// the already-materialized set excludes ONLY CANCELLED).
+		if S(t, "status") == TaskCancelled {
+			continue
+		}
+		id := S(t, "id")
+		if id == "" || counted[id] {
+			continue
+		}
+		counted[id] = true
+		materialized[escalationHatchIdentity(childProfile, S(t, "objective"))] = true
+		if TerminalTaskStatuses[S(t, "status")] {
+			if S(t, "status") == TaskSuperseded {
+				superseded = append(superseded, id)
+			}
+			continue
+		}
+		live++
 	}
-	collection, err := s.Store.GetCollection(collectionID)
-	if err != nil {
-		return false, err
+	// Bounded transitive superseded_by walk from any superseded hatch child: its replacement's
+	// question identity also counts as materialized so the fan-out never re-creates resolved work.
+	seen := map[string]bool{}
+	for _, id := range superseded {
+		seen[id] = true
 	}
-	changed := false
-	for _, caller := range tasks {
-		if S(caller, "status") != TaskWaiting {
-			continue
-		}
-		profile := S(caller, "profile")
-		if profile != "critic" && profile != "review" && profile != "plan_review" && profile != "advise" {
-			continue
-		}
-		requests := Slice(M(caller, "result"), "explore_required")
-		if len(requests) == 0 {
-			continue
-		}
-		existing := Row(nil)
-		for i := len(tasks) - 1; i >= 0; i-- {
-			if S(tasks[i], "profile") == "explore" && S(tasks[i], "requested_by_task_id") == S(caller, "id") && S(tasks[i], "status") != TaskCancelled && S(tasks[i], "status") != TaskSuperseded {
-				existing = tasks[i]
+	queue := append([]string{}, superseded...)
+	for len(queue) > 0 && len(seen) <= supersedeWalkBound {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, e := range edges {
+			if S(e, "relation") != "superseded_by" || S(e, "from_task_id") != cur {
+				continue
+			}
+			nxt := S(e, "to_task_id")
+			if nxt == "" || seen[nxt] {
+				continue
+			}
+			seen[nxt] = true
+			queue = append(queue, nxt)
+			for _, t := range tasks {
+				if S(t, "id") != nxt {
+					continue
+				}
+				if !counted[nxt] {
+					counted[nxt] = true
+					materialized[escalationHatchIdentity(S(t, "profile"), S(t, "objective"))] = true
+					if S(t, "profile") == childProfile && S(t, "requested_by_task_id") == callerID && !TerminalTaskStatuses[S(t, "status")] {
+						live++
+					}
+				}
+				break
+			}
+			if len(seen) > supersedeWalkBound {
 				break
 			}
 		}
-		if existing != nil {
-			continue
-		}
-		q := researchRequestQuestion(requests[0])
-		if q == "" {
-			q = "Resolve the repository-internal uncertainty identified by the requesting task."
-		}
-		objective := fmt.Sprintf("Answer this bounded question using read-only discovery of the repository only, before %s %s resumes: %s Do not perform external retrieval; the answer must come from the current working tree. Trace what depends on the relevant targets across every medium, establish negative findings with exact commands and scope, and report concrete paths, symbols, tests, configuration, and docs. Return structured summary, findings, evidence, assumptions, risks, and unresolved.", profile, S(caller, "id"), q)
-		_, _, e := s.Store.CreateTask(CreateTaskOptions{ProjectID: S(collection, "project_id"), CollectionID: collectionID, Profile: "explore", Title: "Explore requested by " + S(caller, "id"), Objective: objective, Reason: "Structured EXPLORE_REQUIRED escalation from " + profile, ParentTaskID: S(caller, "id"), RequestedByTaskID: S(caller, "id"), WorkspaceMode: "collection", Depth: I(caller, "depth") + 1, AllowDedupe: false, SpawnedByTaskID: S(caller, "id"), BlockingCallerTaskID: S(caller, "id")})
-		if e != nil {
-			return changed, e
-		}
-		_ = s.Store.Event(S(collection, "project_id"), collectionID, S(caller, "id"), "", "EXPLORE_REQUIRED", Row{"requesting_profile": profile, "question": q})
-		changed = true
 	}
-	return changed, nil
+	return materialized, live
 }
 
 func (s *Scheduler) enforcePlanningPolicy(collectionID string) (bool, error) {
@@ -1568,18 +1754,25 @@ func (s *Scheduler) observeStuckFloors(collectionID string) {
 	if s.Store == nil {
 		return
 	}
-	c, err := s.Store.GetCollection(collectionID)
-	if err != nil || !planningGateCoherent(c) {
-		return
-	}
-	tasks, err := s.Store.ListTasks(collectionID)
+	// Phase 3.6 zero-semantics read win: the GetCollection + ListTasks + ListEdges (through
+	// materialFingerprint) trio is now ONE batched snapshot carrying the same rows in the
+	// same ORDER BY created_at sequence, and the fingerprint runs through the existing
+	// materialFingerprintFromRows core. The collection twin deliberately keeps calling the
+	// cid-facing Store.CollectionBlockedReason wrapper below, at the same point in the
+	// sequence it already occupied: a coordinator attention raised by the holds twin just
+	// above is a fresh NONTERMINAL task, and the wrapper's own later read is what makes the
+	// projection see it. Folding that read into this earlier snapshot would let both twins
+	// escalate on one tick, so it is not taken.
+	snaps, err := s.Store.loadCollectionRows([]string{collectionID})
 	if err != nil {
 		return
 	}
-	fp, err := s.materialFingerprint(c, tasks, false)
-	if err != nil {
+	sn := snaps[collectionID]
+	if sn == nil || sn.collection == nil || !planningGateCoherent(sn.collection) {
 		return
 	}
+	c, tasks := sn.collection, sn.tasks
+	fp := materialFingerprintFromRows(S(c, "objective"), tasks, sn.edges, false)
 	s.observeStuckFloorHolds(c, tasks, fp)
 	s.observeStuckCollectionBlock(c, tasks, fp)
 }
@@ -1720,6 +1913,43 @@ const acceptanceReadinessEvent = "ACCEPTANCE_READINESS_WOULD_BLOCK"
 // of that churn; 60s buys an unmeasurable extra ~0.5 invocations/s while doubling the only
 // real downside. Deliberately NOT the 60s the Phase 3 tracker sketch suggested.
 const acceptanceReadinessCooldown = 30 * time.Second
+
+// recoverySweepCooldown rate-limits the daemon's COLD recovery sweeps per collection
+// (docs/PERFORMANCE.md Phase 3.6): the planned-review carry heal, the repair-lineage carry
+// backfill, and the stuck-floor observation twins. None of them can change what the SAME
+// tick's readiness, staging, reconciliation or terminal-state checks decide about a graph
+// that has not moved since the last sweep, yet on an idle daemon they were re-evaluated on
+// every 1s poll tick, which is the background read cost that dominated inter-hop latency.
+// Like acceptanceReadinessCooldown the interval is an internal constant by design — no
+// config key, CLI flag, or schema column — and the interval is deliberately the same 30s
+// so both sweeps for one collection share one mental cadence.
+//
+// The visible trade is heal latency: a graph whose healable gap appears during a cooling
+// window is healed on the next sweep tick, up to 30s later, instead of on the tick it
+// appeared. The tick that decides BLOCKED is still per-tick, and the daemon's
+// BLOCKED -> RUNNING probe plus the next sweep tick are the existing recovery path for
+// exactly that shape; only the speed of the self-heal changes, never its outcome.
+const recoverySweepCooldown = 30 * time.Second
+
+// recoverySweepDue reports whether the cold recovery sweeps run for this collection on
+// this tick, cloning the readySwept semantics exactly: the entry is recorded before the
+// sweeps run, a nil map or an absent/zero entry falls through and sweeps immediately, and
+// the comparison is a monotonic-preserving now.Sub so a step/NTP clock change cannot
+// freeze or prematurely re-arm the sweep. Because the map is nil-safe, a Scheduler built
+// without NewScheduler (test fixtures, any future literal construction) sweeps on its
+// first reconcile — which is what keeps the existing direct-sweep suites, each of which
+// drives a fresh scheduler, byte-identical AND what pins post-restart recovery.
+func (s *Scheduler) recoverySweepDue(collectionID string) bool {
+	now := time.Now()
+	if last, ok := s.recoverySwept[collectionID]; ok && !last.IsZero() && now.Sub(last) < recoverySweepCooldown {
+		return false
+	}
+	if s.recoverySwept == nil {
+		s.recoverySwept = map[string]time.Time{}
+	}
+	s.recoverySwept[collectionID] = now
+	return true
+}
 
 // observeAcceptanceReadiness is the acceptance-readiness observability twin of
 // observeStuckFloors. The reconcile loop only visits RUNNING/BLOCKED collections, so a
@@ -2936,14 +3166,28 @@ func (s *Scheduler) backfillPlannedReviewCarryEdges(cid string) (int, error) {
 	if s.Store == nil {
 		return 0, nil
 	}
-	c, err := s.Store.GetCollection(cid)
+	// Phase 3.6 zero-semantics read win: this sweep used to pay GetCollection, then a
+	// whole snapshot inside CollectionBlockedReason, then ListTasks and ListEdges for
+	// rows the same pass had already loaded. One snapshot now serves the status/coherence
+	// check, the shared COVERAGE_GAP projection, and the task/edge rows below. The
+	// projection call is literally the one Store.CollectionBlockedReason delegates to, so
+	// the gate predicate is identical by construction, and the snapshot's tasks/edges are
+	// the same ORDER BY created_at rows ListTasks/ListEdges return for one collection. The
+	// sweep performs no read after its AddEdge writes, so nothing downstream can observe a
+	// staleness difference.
+	snaps, err := s.Store.loadCollectionRows([]string{cid})
 	if err != nil {
 		return 0, err
 	}
+	sn := snaps[cid]
+	if sn == nil || sn.collection == nil {
+		return 0, fmt.Errorf("collection not found: %s", cid)
+	}
+	c := sn.collection
 	if S(c, "status") != "BLOCKED" || !planningGateCoherent(c) {
 		return 0, nil
 	}
-	predicate, offending := s.Store.CollectionBlockedReason(cid)
+	predicate, offending := blockedReasonFromSnapshot(c, sn)
 	if predicate != blockedReasonCoverageGap {
 		return 0, nil
 	}
@@ -2956,14 +3200,7 @@ func (s *Scheduler) backfillPlannedReviewCarryEdges(cid string) (int, error) {
 	if len(covMissing) == 0 {
 		return 0, nil
 	}
-	tasks, err := s.Store.ListTasks(cid)
-	if err != nil {
-		return 0, err
-	}
-	edges, err := s.Store.ListEdges(cid)
-	if err != nil {
-		return 0, err
-	}
+	tasks, edges := sn.tasks, sn.edges
 	by := map[string]Row{}
 	for _, t := range tasks {
 		by[S(t, "id")] = t
@@ -3061,33 +3298,58 @@ func (s *Scheduler) reconcileCollection(collectionID string) (string, error) {
 	if _, err = s.Store.RefreshWaitingTasks(collectionID); err != nil {
 		return "", err
 	}
-	// Planned-review coverage carry backfill: heal a settled COHERENT BLOCKED Collection
-	// whose only blocker is a COVERAGE_GAP over a COMPLETE implement that a coordinator-
-	// planned COMPLETE review already verified by a passing verdict carried ONLY as a
-	// depends_on prerequisite (no verifies edge, no review parent). It is a strict no-op on
-	// every other graph and runs BEFORE the stuck-floor escalation below so a deterministically
-	// healable coverage gap self-resolves instead of escalating a spurious coordinator
-	// attention; observeStuckFloors stays pure detection for any remaining structural stuck
-	// cause. It is disjoint from the repair-lineage sweep below (that one requires a
-	// verdict=fail anchor; this one requires none). Errors tolerated; never fails reconcile.
-	if _, err := s.backfillPlannedReviewCarryEdges(collectionID); err != nil {
-		fmt.Printf("praector: collection %s planned-review carry sweep failed: %v\n", collectionID, err)
+	// Phase 3.6 recovery-sweep cooldown: the three cold heal/escalation sweeps below
+	// share ONE gate at this call site, cloning Scheduler.readySwept's per-collection
+	// pattern (recoverySweepDue). They are deliberately gated HERE and never inside a
+	// sweep body: the existing suites call each sweep function directly and repeatedly
+	// on one scheduler, and the gate keeps those call sites byte-identical. The gate is
+	// all-or-none so the documented sweep-before-twin ORDER is preserved on every tick
+	// that sweeps, and on a cooled tick no sweep and no escalation twin runs at all — a
+	// heal that the carry sweep would have attached cannot be paired with the
+	// stuck-floor/escalation attention for the same gap in the same tick.
+	//
+	// Readiness, reconciliation, staging and the terminal recompute stay PER TICK: only
+	// these cold recovery passes are rate-limited, and the first tick after a daemon
+	// (re)start always runs them, because their whole purpose is healing a graph that
+	// survived a crash (recovery is never delayed up to the interval).
+	if s.recoverySweepDue(collectionID) {
+		// Planned-review coverage carry backfill: heal a settled COHERENT BLOCKED Collection
+		// whose only blocker is a COVERAGE_GAP over a COMPLETE implement that a coordinator-
+		// planned COMPLETE review already verified by a passing verdict carried ONLY as a
+		// depends_on prerequisite (no verifies edge, no review parent). It is a strict no-op on
+		// every other graph and runs BEFORE the stuck-floor escalation below so a deterministically
+		// healable coverage gap self-resolves instead of escalating a spurious coordinator
+		// attention; observeStuckFloors stays pure detection for any remaining structural stuck
+		// cause. It is disjoint from the repair-lineage sweep below (that one requires a
+		// verdict=fail anchor; this one requires none). Errors tolerated; never fails reconcile.
+		if _, err := s.backfillPlannedReviewCarryEdges(collectionID); err != nil {
+			fmt.Printf("praector: collection %s planned-review carry sweep failed: %v\n", collectionID, err)
+		}
+		// Stuck-floor liveness: surface a permanently-held READY implement or a permanently
+		// BLOCKED no-work Collection as one non-blocking Coordinator attention. It never
+		// fails reconciliation (all durable errors are tolerated internally) so a stuck graph
+		// escalates instead of looking healthy while every other liveness mechanism stays silent.
+		s.observeStuckFloors(collectionID)
+		// Retroactive repair-lineage carry-edge backfill: heal a settled BLOCKED
+		// Collection whose failed-review -> repair -> fresh-passing-review cycle settled
+		// before/without ensureReview wiring. It is a strict no-op on healthy graphs and
+		// runs BEFORE the terminal recompute below so the same-tick
+		// UpdateCollectionTerminalState can flip a healed collection to COMPLETE. Its
+		// errors are tolerated internally so a sweep never fails reconciliation.
+		if _, err := s.backfillRepairLineageCarryEdges(collectionID); err != nil {
+			fmt.Printf("praector: collection %s repair-lineage backfill sweep failed: %v\n", collectionID, err)
+		}
 	}
-	// Stuck-floor liveness: surface a permanently-held READY implement or a permanently
-	// BLOCKED no-work Collection as one non-blocking Coordinator attention. It never
-	// fails reconciliation (all durable errors are tolerated internally) so a stuck graph
-	// escalates instead of looking healthy while every other liveness mechanism stays silent.
-	s.observeStuckFloors(collectionID)
-	// Retroactive repair-lineage carry-edge backfill: heal a settled BLOCKED
-	// Collection whose failed-review -> repair -> fresh-passing-review cycle settled
-	// before/without ensureReview wiring. It is a strict no-op on healthy graphs and
-	// runs BEFORE the terminal recompute below so the same-tick
-	// UpdateCollectionTerminalState can flip a healed collection to COMPLETE. Its
-	// errors are tolerated internally so a sweep never fails reconciliation.
-	if _, err := s.backfillRepairLineageCarryEdges(collectionID); err != nil {
-		fmt.Printf("praector: collection %s repair-lineage backfill sweep failed: %v\n", collectionID, err)
-	}
-	return s.Store.UpdateCollectionTerminalState(collectionID)
+	// Phase 3.6 tick-tail batching: the terminal recompute runs off ONE batched snapshot
+	// (loadCollectionRows + the shared reconcileCollectionSnapshot core the batched
+	// `status` path already uses) instead of UpdateCollectionTerminalState's per-query
+	// read fan-out. Loading it here — after every mid-pass mutation: the staging writes,
+	// all three RefreshWaitingTasks release points above, and the heal sweeps — keeps the
+	// snapshot exactly as fresh as those per-query reads were toward same-tick writes, and
+	// preserves the heal-to-COMPLETE-in-the-same-tick contract the carry sweeps rely on.
+	// Only a commit racing this single batched read changes direction: it is observed on
+	// the NEXT tick instead of partway through the pass (docs/PERFORMANCE.md Phase 3.6).
+	return s.Store.reconcileCollectionBatched(collectionID)
 }
 
 func (s *Scheduler) reconcileCollectionSafely(collectionID string) string {

@@ -229,7 +229,8 @@ Good place for:
   `reconcileRevisionsFromRows`, `criticRevalidationFromRows`) that the cid wrappers in
   `store.go` delegate to, keeping one decide implementation for both `Service.Status` and
   the scheduler/claim/delivery/`CollectionShow`/`CollectionRevise` callers;
-- the `reconcileCollectionSnapshot` write-then-decide routine behind `Service.Status`.
+- the `reconcileCollectionSnapshot` write-then-decide routine behind `Service.Status` and behind the daemon's tick tail (`Store.reconcileCollectionBatched`, the batched sibling of `Store.UpdateCollectionTerminalState` that `Scheduler.reconcileCollection` calls instead of the per-query wrapper).
+- the one per-Collection recovery-sweep cooldown at the `Scheduler.reconcileCollection` call site (`Scheduler.recoverySweepDue`): a cadence gate, not a semantic one — it must stay one all-or-none block around the sweeps (never inside a sweep body), while readiness, staging, reconciliation and the terminal recompute stay per-tick.
 
 Avoid:
 
@@ -592,4 +593,4 @@ When changing `praector collection pr`, keep tests for both result generations:
 
 ## Research/evidence policy tests
 
-Changes to planning classification must test both positive and negative research triggers. External/current protocol/provider/regulatory/dependency work should exercise `explore + research -> critic -> coordinator`; purely local work must prove it does not incur unnecessary external research. Deterministic research tests should cover source authority levels, stable claim ids (including cross-task collision qualification), durable exception-decision validation, claim-backed directives, Task Envelope `inherited_research_constraints`, exact inherited-directive preservation, per-claim `research_consistency` dispositions, active-generation revalidation of legacy consumer traces, authoritative-oracle enforcement for external-conformance review, research-result fingerprint staleness, `RESEARCH_REQUIRED` resume behavior, capability-unavailable blocking, the analogous `EXPLORE_REQUIRED` resume/one-live-child dedupe/negative-routing coverage, and implementation input-lineage reconciliation.
+Changes to planning classification must test both positive and negative research triggers. External/current protocol/provider/regulatory/dependency work should exercise `explore + research -> critic -> coordinator`; purely local work must prove it does not incur unnecessary external research. Deterministic research tests should cover source authority levels, stable claim ids (including cross-task collision qualification), durable exception-decision validation, claim-backed directives, Task Envelope `inherited_research_constraints`, exact inherited-directive preservation, per-claim `research_consistency` dispositions, active-generation revalidation of legacy consumer traces, authoritative-oracle enforcement for external-conformance review, research-result fingerprint staleness, `RESEARCH_REQUIRED` resume behavior, capability-unavailable blocking, the analogous `EXPLORE_REQUIRED` resume/per-question-identity-fan-out/cap-drain/negative-routing coverage, and implementation input-lineage reconciliation.
