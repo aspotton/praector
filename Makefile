@@ -88,6 +88,10 @@ export DIST PKG VERSION DATE
 # "## [X.Y.Z] - YYYY-MM-DD" with a fresh empty "## Unreleased" above it.
 # Never commits, tags, or touches go.mod. Exits nonzero on a malformed target,
 # a missing "## Unreleased" header, a silent no-op, or zero files changed.
+# A target equal to the current Version constant counts as a no-op only once its
+# CHANGELOG section has also been renamed: on the FIRST release version.go
+# already holds that version while its notes still sit under "## Unreleased", so
+# there the rename is the real change and exactly one file moves.
 release-bump:
 	@set -eu; \
 	target="$$VERSION"; \
@@ -97,8 +101,9 @@ release-bump:
 	for f in internal/praector/version.go CHANGELOG.md; do \
 		test -f "$$f" || { echo "release-bump: $$f not found" >&2; exit 1; }; \
 	done; \
-	if awk -v v="$$target" 'index($$0, "const Version = \"" v "\"") == 1 { found = 1 } END { exit !found }' internal/praector/version.go; then \
-		echo "release-bump: internal/praector/version.go already holds $$target (silent no-op)" >&2; exit 1; \
+	if awk -v v="$$target" 'index($$0, "const Version = \"" v "\"") == 1 { found = 1 } END { exit !found }' internal/praector/version.go \
+	   && awk -v v="$$target" 'index($$0, "## [" v "] - ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then \
+		echo "release-bump: $$target is already fully applied (internal/praector/version.go holds it and CHANGELOG.md already has its '## [$$target]' section) — refusing a silent no-op" >&2; exit 1; \
 	fi; \
 	if ! awk '/^##[[:space:]]+Unreleased[[:space:]]*$$/ { found = 1 } END { exit !found }' CHANGELOG.md; then \
 		echo "release-bump: CHANGELOG.md has no '## Unreleased' header to rename" >&2; exit 1; \

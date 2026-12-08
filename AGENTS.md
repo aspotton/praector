@@ -130,6 +130,7 @@ When changing a subsystem, update the corresponding docs in the same change:
 | Repository/module architecture | `AGENTS.md`, `docs/DEVELOPMENT.md`, `docs/ARCHITECTURE.md` |
 | Planned public/MCP/escalation direction | `ROADMAP.md`, plus the focused architecture/protocol docs when behavior lands |
 | Version/release | `internal/praector/version.go`, `CHANGELOG.md` |
+| CI workflow or release automation | `.github/workflows/ci.yml` / `release.yml`, plus `README.md` (release/download section), `docs/OPERATIONS.md` (operator release section), and `docs/DEVELOPMENT.md` (CI/release maintenance rules). Release behavior stays `workflow_dispatch`-only, `contents:write`, with no new repository dependency and no change to the existing `build`/`check`/`smoke`/`build-all` target behavior — the `release-bump`/`release-package` targets are additive |
 
 Do not leave behavior discoverable only by reading source or old conversation history.
 
