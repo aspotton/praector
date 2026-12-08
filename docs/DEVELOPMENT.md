@@ -229,7 +229,8 @@ Good place for:
   `reconcileRevisionsFromRows`, `criticRevalidationFromRows`) that the cid wrappers in
   `store.go` delegate to, keeping one decide implementation for both `Service.Status` and
   the scheduler/claim/delivery/`CollectionShow`/`CollectionRevise` callers;
-- the `reconcileCollectionSnapshot` write-then-decide routine behind `Service.Status`.
+- the `reconcileCollectionSnapshot` write-then-decide routine behind `Service.Status` and behind the daemon's tick tail (`Store.reconcileCollectionBatched`, the batched sibling of `Store.UpdateCollectionTerminalState` that `Scheduler.reconcileCollection` calls instead of the per-query wrapper).
+- the one per-Collection recovery-sweep cooldown at the `Scheduler.reconcileCollection` call site (`Scheduler.recoverySweepDue`): a cadence gate, not a semantic one — it must stay one all-or-none block around the sweeps (never inside a sweep body), while readiness, staging, reconciliation and the terminal recompute stay per-tick.
 
 Avoid:
 
