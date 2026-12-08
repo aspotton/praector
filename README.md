@@ -189,6 +189,48 @@ praector collection cleanup COL-xxxxxxxxxx
 praector collection cleanup COL-xxxxxxxxxx --delete-branches
 ```
 
+## Releases
+
+Releases are cut by a person, not by a merge or a schedule. The only release
+entry point is the repository's `Release` workflow, run manually from
+**Actions → Release → Run workflow** with either:
+
+- `bump`: `patch`, `minor`, or `major` (default `patch`), or
+- `version`: an exact `X.Y.Z`, which overrides `bump` when set.
+
+One dispatched job does the whole cut in a deliberately safe order: it resolves
+the target version, refuses to continue if that tag already exists on the remote
+or if `main` already carries the release without its tag, applies
+`make release-bump` to the working tree, runs `make check` (which is the CI for
+the release commit, because a `GITHUB_TOKEN` push never triggers another
+workflow), cross-builds the matrix, packages it, and only then commits, tags,
+and pushes `main` plus the tag as its final mutation. Publishing with
+`gh release create` comes last. So a failed run leaves `main` and every tag
+untouched, and a duplicate dispatch is a no-op rather than a second bump.
+
+`make release-bump VERSION=X.Y.Z` and `make release-package` are the same two
+steps the workflow uses, so a release can be rehearsed locally without
+publishing anything. Continuous integration for ordinary pushes and pull
+requests is a separate `CI` workflow: `make check` on Linux plus the native
+smoke checks on macOS and Windows.
+
+### Downloading a release
+
+Each release publishes six per-platform archives plus `SHA256SUMS.txt` on the
+GitHub Releases page: `praector-<version>-<os>-<arch>` as `.tar.gz` for Linux
+and macOS and `.zip` for Windows. Every archive contains the binary plus
+`LICENSE` and `README.md`.
+
+```bash
+sha256sum -c SHA256SUMS.txt
+tar -xzf praector-<version>-linux-amd64.tar.gz
+install -m 0755 praector-<version>-linux-amd64/praector ~/.local/bin/praector
+```
+
+Windows archives contain `praector.exe`. See
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) for the full operator procedure,
+re-run semantics, and manual recovery when a release stops partway.
+
 ## Documentation map
 
 The documentation is intentionally split so both humans and coding agents can find the right level quickly.

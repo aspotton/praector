@@ -410,7 +410,36 @@ The native executable version is the single source of truth:
 internal/praector/version.go      native executable version
 ```
 
-Release history belongs only in `../CHANGELOG.md`, not README or focused docs. Every repository change updates the changelog: add in-progress work under `Unreleased`; when publishing, move those entries into the new version section.
+Release history belongs only in `../CHANGELOG.md`, not README or focused docs. Every repository change updates the changelog: add in-progress work under `Unreleased`.
+
+Publishing is automated rather than hand-edited. A manual `workflow_dispatch` of the repository's `Release` workflow cuts a release by running `make release-bump VERSION=X.Y.Z`, which moves the `Unreleased` entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section, sets the `Version` constant, builds, packages, pushes `main` plus the `vX.Y.Z` tag, and publishes the GitHub Release. Both Makefile targets are additive and locally runnable, so a release can be rehearsed without publishing anything. The full operator procedure, re-run semantics, and partial-failure recovery are in [`OPERATIONS.md`](OPERATIONS.md#cutting-a-release).
+
+Do not reintroduce a manual "move the entries when publishing" commit — the automation owns that step. If the workflow is genuinely unavailable, the manual equivalent is still `git tag` plus `gh release create` on the commit whose subject is `Release X.Y.Z`.
+
+### CI and release workflow files
+
+```text
+.github/workflows/ci.yml        push/PR CI: make check on ubuntu, smoke on macOS/Windows
+.github/workflows/release.yml   the manual release job described above
+```
+
+Two maintenance rules follow from these files:
+
+- **The smoke steps and build flags exist in two places.** The `Makefile` is
+  the canonical definition, and the macOS/Windows legs of `ci.yml` re-implement
+  the same six `make smoke` invocations plus the `CGO_ENABLED=0 go build
+  -trimpath -ldflags="-s -w"` flags directly, because GNU make is not
+  preinstalled on `windows-latest` and is not manifest-guaranteed on
+  `macos-latest`. That duplication is the only drift risk in this setup:
+  editing the `smoke` target or the build flags without editing `ci.yml` leaves
+  those two legs exercising something other than what the Makefile does. The
+  release job cannot drift, because it calls `make check`, `make build-all`, and
+  `make release-package` instead of repeating them.
+- **The workflow files are the only CI/release behavior.** Nothing in the Go
+  code, CLI, or MCP surface knows about GitHub Actions, and no workflow may add
+  a trigger that runs untrusted pull-request code (`pull_request_target`,
+  `workflow_run`) or request an extra token scope. The release entry point stays
+  `workflow_dispatch` only.
 
 ## Documentation maintenance
 

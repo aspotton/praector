@@ -747,6 +747,169 @@ praector collection cleanup COL-... --force
 
 This is not equivalent to accepting the work.
 
+## Cutting a release
+
+Releasing is an explicit operator action. There is no merge-triggered,
+tag-triggered, or scheduled release automation: the only entry point is the
+repository's `Release` workflow, dispatched by hand.
+
+From the GitHub UI: **Actions → Release → Run workflow**, on `main`, with either
+
+- `bump` = `patch` | `minor` | `major` (default `patch`), or
+- `version` = an exact `X.Y.Z`, which **overrides** `bump` when non-empty.
+
+Or from a terminal:
+
+```bash
+gh workflow run release.yml -f bump=patch        # or: --f version=1.2.3
+gh run watch                                      # follow the dispatched run
+```
+
+The job is a single `ubuntu-latest` run that, in this order:
+
+1. checks out `main` and reads the target `X.Y.Z` from the `Version` constant in
+   `internal/praector/version.go` plus the bump, or takes the explicit
+   `version` input (validated against `^[0-9]+\.[0-9]+\.[0-9]+$` before it is
+   used, and passed only through environment indirection, never interpolated
+   into a command);
+2. runs the re-run guard described below;
+3. applies `make release-bump VERSION=X.Y.Z` to the working tree only;
+4. runs `make check` — this **is** the CI for the release commit (see the
+   self-trigger note below), then `make build-all` and `make release-package`,
+   which yields the six `praector-X.Y.Z-<os>-<arch>` archives (`.tar.gz` for
+   Linux/macOS, `.zip` for Windows, each containing the binary, `LICENSE`, and
+   `README.md`) plus `SHA256SUMS.txt`, and confirms `sha256sum -c` passes and
+   the built binary reports the tagged version;
+5. extracts this version's CHANGELOG section;
+6. commits the two changed files as `Release X.Y.Z`, tags that commit `vX.Y.Z`,
+   and pushes `main` then the tag — the **final** mutation of the run;
+7. publishes with `gh release create vX.Y.Z -F <changelog-section.md>
+   --verify-tag` plus the six archives and `SHA256SUMS.txt`, authenticated by
+   the built-in `GITHUB_TOKEN` (there is no install-`gh` step and no PAT).
+
+Because everything up to step 6 is local, any earlier failure leaves `main` and
+every tag byte-untouched. A rejected (non-fast-forward) push aborts at step 6
+before any release exists.
+
+The two Makefile targets are the same ones the workflow calls, so a release can
+be rehearsed locally without publishing anything:
+
+```bash
+make release-bump VERSION=1.2.3   # working tree only; refuses a silent no-op
+make release-package VERSION=1.2.3
+git checkout -- internal/praector/version.go CHANGELOG.md
+```
+
+`release-bump` deliberately exits nonzero — changing nothing — when the target is
+not an exact `X.Y.Z`, when `CHANGELOG.md` has no `## Unreleased` header to rename,
+when the target is already fully applied (both the `Version` constant and the
+bracketed CHANGELOG section), or when neither file would change. It never
+commits, tags, or touches `go.mod`.
+
+### Re-run and partial-failure semantics
+
+Two dispatches must never both push `main`, so the workflow serializes them
+(`concurrency: release`, `cancel-in-progress: false` — cancelling mid-push would
+itself be a half-published release) and guards before writing anything. Every
+guard is a **remote** query: `actions/checkout` at the default `fetch-depth`
+fetches no tags, so `git tag` would tell the job nothing.
+
+- Tag `vX.Y.Z` already exists on origin → abort. A duplicate dispatch is a
+  no-op, not a second bump.
+- `main`'s tip is a `Release X` commit whose `vX` tag is missing → abort. This
+  is the half-published state from a run that died between the two pushes. It is
+  detected from the commit **shape**, not from the computed target: after such a
+  push `version.go` already reads `X`, so a `patch` dispatch would otherwise
+  compute `X+1` and quietly move `X`'s changelog section under the wrong tag.
+  Refusing here is intentional — recover it by hand rather than re-dispatching.
+- `main` already sets `Version` to the target **and** already carries that
+  version's renamed CHANGELOG section, but the tag is missing → abort. (A target
+  that merely equals the current `Version` constant with the section still under
+  `## Unreleased` is a legitimate pending release, not a partial one — that is
+  exactly the shape of the first release.)
+- `main` moved between checkout and guard → abort rather than bump a stale base.
+
+What each crash point means:
+
+| Failure | State | Action |
+| --- | --- | --- |
+| Anything before the push | `main` and tags untouched | fix and re-dispatch |
+| Rejected `main` push | nothing published | re-dispatch once `main` is current |
+| `main` pushed, tag push failed | release commit on `main`, no tag | tag that commit and finish by hand (below); do **not** re-dispatch |
+| Tag pushed, `main` not | tag exists, `main` unchanged | the guard blocks re-dispatch; merge or reset `main` onto the tagged commit, then publish by hand |
+| Publish failed | commit and tag both on `main` | publish by hand (below) |
+
+`gh release create` is itself non-atomic (draft, upload assets, publish), so a
+publish failure can leave a draft or a partial asset set. Recovery is the same
+command the workflow runs — the commit and tag are already correct, so no new
+release work is needed:
+
+```bash
+git fetch --tags origin
+git switch -c recover-vX.Y.Z "vX.Y.Z"
+make release-package VERSION=X.Y.Z
+awk -v v=X.Y.Z '
+  BEGIN { bracketed = "## [" v "]"; bare = "## " v; started = 0 }
+  started && /^##/ { exit }
+  !started && (substr($0, 1, length(bracketed)) == bracketed \
+    || (substr($0, 1, length(bare)) == bare \
+        && (length($0) == length(bare) || substr($0, length(bare) + 1, 1) ~ /[[:space:]]/))) { started = 1 }
+  started' CHANGELOG.md > notes.md
+gh release create "vX.Y.Z" -F notes.md --verify-tag \
+  dist/release/praector-X.Y.Z-*.tar.gz dist/release/praector-X.Y.Z-*.zip \
+  dist/release/SHA256SUMS.txt
+```
+
+The extractor is the same positional, format-robust one the workflow uses: it
+accepts either the newer `## [X.Y.Z] - YYYY-MM-DD` heading or an older bare
+`## X.Y.Z` heading, and stops at the next `^## ` line, because the file's
+history mixes both spellings.
+
+If a draft was left behind, `gh release edit "vX.Y.Z" --draft=false` publishes
+it; `gh release delete vX.Y.Z --yes` (which never deletes the tag unless
+`--cleanup-tag` is passed) clears the way for a clean retry.
+
+### Why release is one job (GITHUB_TOKEN self-trigger)
+
+Events created with the repository `GITHUB_TOKEN` deliberately do **not** start
+new workflow runs. The tag created here never fires a tag-triggered workflow,
+and pushing the release commit never fires `CI`. That is why build, package, and
+publish all live inside this one dispatched job and why the job runs `make check`
+itself. Splitting publish into a tag-triggered workflow would silently never
+run, and introducing a PAT to force a re-trigger is not an acceptable fix.
+
+The job holds `contents: write` for the push and the publish. `GH_TOKEN` is
+exported only to the publish step; the checkout action does persist the token
+into the git config for the whole job, so the exposure is documented here rather
+than pretended away. Splitting the job would duplicate the build, and is
+deferred, not ignored.
+
+### Operator preconditions and CI notes
+
+- The hosted repository must let the workflow push directly to the default
+  branch. Branch protection that blocks pushes (or requires a PR) makes the
+  release push fail with a clear error. The workflow never changes repository
+  settings.
+- Both workflows pin `go-version: "1.23"` to match `go.mod`. That pin is past
+  upstream Go security support and is **not** in the runner tool-cache, so
+  `setup-go` downloads it (CI therefore needs network). It is deliberate for
+  reproducibility; bump it consciously.
+- `CI` runs `make check` on ubuntu plus the native smoke checks directly on
+  macOS and Windows, because GNU make is not preinstalled on `windows-latest`
+  and is not manifest-guaranteed on `macos-latest`. CI installs no dolt: the
+  real-dolt conformance tests self-skip when it is absent.
+- `CI` cancels superseded runs for pull-request ref groups only, and both
+  workflows keep least-privilege permissions (`contents: read` for CI,
+  `contents: write` for release, with no extra scopes and no
+  `pull_request_target`/`workflow_run` trigger anywhere).
+- The first release after this automation lands has a specific quirk: the
+  `Version` constant already reads the version whose notes still sit under
+  `## Unreleased`. Pass the explicit `version` input for that first dispatch (the
+  version currently in `version.go`) so the tag, the notes, and the release body
+  all agree, instead of a default `patch` bump that would move the already-shipped
+  work under the next version's heading. There is deliberately no special
+  code path for this — the explicit `version` input is the mechanism.
+
 ## Memory and decisions
 
 Accepted project memory:
