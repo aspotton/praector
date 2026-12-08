@@ -348,7 +348,7 @@ func (s *Service) Status(ctx context.Context, in StatusInput) (StatusOutput, err
 			return StatusOutput{}, fmt.Errorf("collection not found: %s", target)
 		}
 		if !in.NoReconcile {
-			s.store.reconcileCollectionSnapshot(sn)
+			_ = s.store.reconcileCollectionSnapshot(sn)
 		}
 		cs := s.collectionStatusFromSnapshot(sn.collection, sn)
 		return StatusOutput{Kind: "collection", Collection: &cs}, nil
@@ -387,7 +387,7 @@ func (s *Service) Status(ctx context.Context, in StatusInput) (StatusOutput, err
 			continue
 		}
 		if !in.NoReconcile {
-			s.store.reconcileCollectionSnapshot(sn)
+			_ = s.store.reconcileCollectionSnapshot(sn)
 		}
 		st := s.collectionStatusFromSnapshot(sn.collection, sn)
 		out.Collections = append(out.Collections, &st)

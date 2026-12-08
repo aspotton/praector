@@ -24,6 +24,13 @@ type Scheduler struct {
 	quarantined         map[string]bool
 	reportedQuarantines map[string]bool
 	readySwept          map[string]time.Time
+	// recoverySwept rate-limits the cold recovery/repair sweeps (the planned-review
+	// carry heal, the repair-lineage carry backfill, and the stuck-floor observation
+	// twins) per collection, cloning readySwept's shape and semantics. It is consulted
+	// only at the reconcileCollection call site, never inside a sweep body, and the
+	// three sweeps share this ONE entry so they always run all-or-none in their
+	// documented order. See recoverySweepCooldown and docs/PERFORMANCE.md Phase 3.6.
+	recoverySwept map[string]time.Time
 }
 
 func NewScheduler(store *Store, cfg GlobalConfig, maxWorkers int) (*Scheduler, error) {
@@ -31,7 +38,7 @@ func NewScheduler(store *Store, cfg GlobalConfig, maxWorkers int) (*Scheduler, e
 	if err != nil {
 		return nil, err
 	}
-	return &Scheduler{Store: store, Cfg: cfg, Workspace: workspace, MaxWorkersOverride: maxWorkers, quarantined: map[string]bool{}, reportedQuarantines: map[string]bool{}, readySwept: map[string]time.Time{}}, nil
+	return &Scheduler{Store: store, Cfg: cfg, Workspace: workspace, MaxWorkersOverride: maxWorkers, quarantined: map[string]bool{}, reportedQuarantines: map[string]bool{}, readySwept: map[string]time.Time{}, recoverySwept: map[string]time.Time{}}, nil
 }
 
 func (s *Scheduler) ExclusiveScheduler() (*FileLock, error) {
@@ -1568,18 +1575,25 @@ func (s *Scheduler) observeStuckFloors(collectionID string) {
 	if s.Store == nil {
 		return
 	}
-	c, err := s.Store.GetCollection(collectionID)
-	if err != nil || !planningGateCoherent(c) {
-		return
-	}
-	tasks, err := s.Store.ListTasks(collectionID)
+	// Phase 3.6 zero-semantics read win: the GetCollection + ListTasks + ListEdges (through
+	// materialFingerprint) trio is now ONE batched snapshot carrying the same rows in the
+	// same ORDER BY created_at sequence, and the fingerprint runs through the existing
+	// materialFingerprintFromRows core. The collection twin deliberately keeps calling the
+	// cid-facing Store.CollectionBlockedReason wrapper below, at the same point in the
+	// sequence it already occupied: a coordinator attention raised by the holds twin just
+	// above is a fresh NONTERMINAL task, and the wrapper's own later read is what makes the
+	// projection see it. Folding that read into this earlier snapshot would let both twins
+	// escalate on one tick, so it is not taken.
+	snaps, err := s.Store.loadCollectionRows([]string{collectionID})
 	if err != nil {
 		return
 	}
-	fp, err := s.materialFingerprint(c, tasks, false)
-	if err != nil {
+	sn := snaps[collectionID]
+	if sn == nil || sn.collection == nil || !planningGateCoherent(sn.collection) {
 		return
 	}
+	c, tasks := sn.collection, sn.tasks
+	fp := materialFingerprintFromRows(S(c, "objective"), tasks, sn.edges, false)
 	s.observeStuckFloorHolds(c, tasks, fp)
 	s.observeStuckCollectionBlock(c, tasks, fp)
 }
@@ -1720,6 +1734,43 @@ const acceptanceReadinessEvent = "ACCEPTANCE_READINESS_WOULD_BLOCK"
 // of that churn; 60s buys an unmeasurable extra ~0.5 invocations/s while doubling the only
 // real downside. Deliberately NOT the 60s the Phase 3 tracker sketch suggested.
 const acceptanceReadinessCooldown = 30 * time.Second
+
+// recoverySweepCooldown rate-limits the daemon's COLD recovery sweeps per collection
+// (docs/PERFORMANCE.md Phase 3.6): the planned-review carry heal, the repair-lineage carry
+// backfill, and the stuck-floor observation twins. None of them can change what the SAME
+// tick's readiness, staging, reconciliation or terminal-state checks decide about a graph
+// that has not moved since the last sweep, yet on an idle daemon they were re-evaluated on
+// every 1s poll tick, which is the background read cost that dominated inter-hop latency.
+// Like acceptanceReadinessCooldown the interval is an internal constant by design — no
+// config key, CLI flag, or schema column — and the interval is deliberately the same 30s
+// so both sweeps for one collection share one mental cadence.
+//
+// The visible trade is heal latency: a graph whose healable gap appears during a cooling
+// window is healed on the next sweep tick, up to 30s later, instead of on the tick it
+// appeared. The tick that decides BLOCKED is still per-tick, and the daemon's
+// BLOCKED -> RUNNING probe plus the next sweep tick are the existing recovery path for
+// exactly that shape; only the speed of the self-heal changes, never its outcome.
+const recoverySweepCooldown = 30 * time.Second
+
+// recoverySweepDue reports whether the cold recovery sweeps run for this collection on
+// this tick, cloning the readySwept semantics exactly: the entry is recorded before the
+// sweeps run, a nil map or an absent/zero entry falls through and sweeps immediately, and
+// the comparison is a monotonic-preserving now.Sub so a step/NTP clock change cannot
+// freeze or prematurely re-arm the sweep. Because the map is nil-safe, a Scheduler built
+// without NewScheduler (test fixtures, any future literal construction) sweeps on its
+// first reconcile — which is what keeps the existing direct-sweep suites, each of which
+// drives a fresh scheduler, byte-identical AND what pins post-restart recovery.
+func (s *Scheduler) recoverySweepDue(collectionID string) bool {
+	now := time.Now()
+	if last, ok := s.recoverySwept[collectionID]; ok && !last.IsZero() && now.Sub(last) < recoverySweepCooldown {
+		return false
+	}
+	if s.recoverySwept == nil {
+		s.recoverySwept = map[string]time.Time{}
+	}
+	s.recoverySwept[collectionID] = now
+	return true
+}
 
 // observeAcceptanceReadiness is the acceptance-readiness observability twin of
 // observeStuckFloors. The reconcile loop only visits RUNNING/BLOCKED collections, so a
@@ -2936,14 +2987,28 @@ func (s *Scheduler) backfillPlannedReviewCarryEdges(cid string) (int, error) {
 	if s.Store == nil {
 		return 0, nil
 	}
-	c, err := s.Store.GetCollection(cid)
+	// Phase 3.6 zero-semantics read win: this sweep used to pay GetCollection, then a
+	// whole snapshot inside CollectionBlockedReason, then ListTasks and ListEdges for
+	// rows the same pass had already loaded. One snapshot now serves the status/coherence
+	// check, the shared COVERAGE_GAP projection, and the task/edge rows below. The
+	// projection call is literally the one Store.CollectionBlockedReason delegates to, so
+	// the gate predicate is identical by construction, and the snapshot's tasks/edges are
+	// the same ORDER BY created_at rows ListTasks/ListEdges return for one collection. The
+	// sweep performs no read after its AddEdge writes, so nothing downstream can observe a
+	// staleness difference.
+	snaps, err := s.Store.loadCollectionRows([]string{cid})
 	if err != nil {
 		return 0, err
 	}
+	sn := snaps[cid]
+	if sn == nil || sn.collection == nil {
+		return 0, fmt.Errorf("collection not found: %s", cid)
+	}
+	c := sn.collection
 	if S(c, "status") != "BLOCKED" || !planningGateCoherent(c) {
 		return 0, nil
 	}
-	predicate, offending := s.Store.CollectionBlockedReason(cid)
+	predicate, offending := blockedReasonFromSnapshot(c, sn)
 	if predicate != blockedReasonCoverageGap {
 		return 0, nil
 	}
@@ -2956,14 +3021,7 @@ func (s *Scheduler) backfillPlannedReviewCarryEdges(cid string) (int, error) {
 	if len(covMissing) == 0 {
 		return 0, nil
 	}
-	tasks, err := s.Store.ListTasks(cid)
-	if err != nil {
-		return 0, err
-	}
-	edges, err := s.Store.ListEdges(cid)
-	if err != nil {
-		return 0, err
-	}
+	tasks, edges := sn.tasks, sn.edges
 	by := map[string]Row{}
 	for _, t := range tasks {
 		by[S(t, "id")] = t
@@ -3061,33 +3119,58 @@ func (s *Scheduler) reconcileCollection(collectionID string) (string, error) {
 	if _, err = s.Store.RefreshWaitingTasks(collectionID); err != nil {
 		return "", err
 	}
-	// Planned-review coverage carry backfill: heal a settled COHERENT BLOCKED Collection
-	// whose only blocker is a COVERAGE_GAP over a COMPLETE implement that a coordinator-
-	// planned COMPLETE review already verified by a passing verdict carried ONLY as a
-	// depends_on prerequisite (no verifies edge, no review parent). It is a strict no-op on
-	// every other graph and runs BEFORE the stuck-floor escalation below so a deterministically
-	// healable coverage gap self-resolves instead of escalating a spurious coordinator
-	// attention; observeStuckFloors stays pure detection for any remaining structural stuck
-	// cause. It is disjoint from the repair-lineage sweep below (that one requires a
-	// verdict=fail anchor; this one requires none). Errors tolerated; never fails reconcile.
-	if _, err := s.backfillPlannedReviewCarryEdges(collectionID); err != nil {
-		fmt.Printf("praector: collection %s planned-review carry sweep failed: %v\n", collectionID, err)
+	// Phase 3.6 recovery-sweep cooldown: the three cold heal/escalation sweeps below
+	// share ONE gate at this call site, cloning Scheduler.readySwept's per-collection
+	// pattern (recoverySweepDue). They are deliberately gated HERE and never inside a
+	// sweep body: the existing suites call each sweep function directly and repeatedly
+	// on one scheduler, and the gate keeps those call sites byte-identical. The gate is
+	// all-or-none so the documented sweep-before-twin ORDER is preserved on every tick
+	// that sweeps, and on a cooled tick no sweep and no escalation twin runs at all — a
+	// heal that the carry sweep would have attached cannot be paired with the
+	// stuck-floor/escalation attention for the same gap in the same tick.
+	//
+	// Readiness, reconciliation, staging and the terminal recompute stay PER TICK: only
+	// these cold recovery passes are rate-limited, and the first tick after a daemon
+	// (re)start always runs them, because their whole purpose is healing a graph that
+	// survived a crash (recovery is never delayed up to the interval).
+	if s.recoverySweepDue(collectionID) {
+		// Planned-review coverage carry backfill: heal a settled COHERENT BLOCKED Collection
+		// whose only blocker is a COVERAGE_GAP over a COMPLETE implement that a coordinator-
+		// planned COMPLETE review already verified by a passing verdict carried ONLY as a
+		// depends_on prerequisite (no verifies edge, no review parent). It is a strict no-op on
+		// every other graph and runs BEFORE the stuck-floor escalation below so a deterministically
+		// healable coverage gap self-resolves instead of escalating a spurious coordinator
+		// attention; observeStuckFloors stays pure detection for any remaining structural stuck
+		// cause. It is disjoint from the repair-lineage sweep below (that one requires a
+		// verdict=fail anchor; this one requires none). Errors tolerated; never fails reconcile.
+		if _, err := s.backfillPlannedReviewCarryEdges(collectionID); err != nil {
+			fmt.Printf("praector: collection %s planned-review carry sweep failed: %v\n", collectionID, err)
+		}
+		// Stuck-floor liveness: surface a permanently-held READY implement or a permanently
+		// BLOCKED no-work Collection as one non-blocking Coordinator attention. It never
+		// fails reconciliation (all durable errors are tolerated internally) so a stuck graph
+		// escalates instead of looking healthy while every other liveness mechanism stays silent.
+		s.observeStuckFloors(collectionID)
+		// Retroactive repair-lineage carry-edge backfill: heal a settled BLOCKED
+		// Collection whose failed-review -> repair -> fresh-passing-review cycle settled
+		// before/without ensureReview wiring. It is a strict no-op on healthy graphs and
+		// runs BEFORE the terminal recompute below so the same-tick
+		// UpdateCollectionTerminalState can flip a healed collection to COMPLETE. Its
+		// errors are tolerated internally so a sweep never fails reconciliation.
+		if _, err := s.backfillRepairLineageCarryEdges(collectionID); err != nil {
+			fmt.Printf("praector: collection %s repair-lineage backfill sweep failed: %v\n", collectionID, err)
+		}
 	}
-	// Stuck-floor liveness: surface a permanently-held READY implement or a permanently
-	// BLOCKED no-work Collection as one non-blocking Coordinator attention. It never
-	// fails reconciliation (all durable errors are tolerated internally) so a stuck graph
-	// escalates instead of looking healthy while every other liveness mechanism stays silent.
-	s.observeStuckFloors(collectionID)
-	// Retroactive repair-lineage carry-edge backfill: heal a settled BLOCKED
-	// Collection whose failed-review -> repair -> fresh-passing-review cycle settled
-	// before/without ensureReview wiring. It is a strict no-op on healthy graphs and
-	// runs BEFORE the terminal recompute below so the same-tick
-	// UpdateCollectionTerminalState can flip a healed collection to COMPLETE. Its
-	// errors are tolerated internally so a sweep never fails reconciliation.
-	if _, err := s.backfillRepairLineageCarryEdges(collectionID); err != nil {
-		fmt.Printf("praector: collection %s repair-lineage backfill sweep failed: %v\n", collectionID, err)
-	}
-	return s.Store.UpdateCollectionTerminalState(collectionID)
+	// Phase 3.6 tick-tail batching: the terminal recompute runs off ONE batched snapshot
+	// (loadCollectionRows + the shared reconcileCollectionSnapshot core the batched
+	// `status` path already uses) instead of UpdateCollectionTerminalState's per-query
+	// read fan-out. Loading it here — after every mid-pass mutation: the staging writes,
+	// all three RefreshWaitingTasks release points above, and the heal sweeps — keeps the
+	// snapshot exactly as fresh as those per-query reads were toward same-tick writes, and
+	// preserves the heal-to-COMPLETE-in-the-same-tick contract the carry sweeps rely on.
+	// Only a commit racing this single batched read changes direction: it is observed on
+	// the NEXT tick instead of partway through the pass (docs/PERFORMANCE.md Phase 3.6).
+	return s.Store.reconcileCollectionBatched(collectionID)
 }
 
 func (s *Scheduler) reconcileCollectionSafely(collectionID string) string {
