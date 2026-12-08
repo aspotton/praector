@@ -1,0 +1,92 @@
+# Repository CI for pushes and pull requests.
+#
+# The ubuntu job runs `make check`, which is hermetic: gofmt + go vet +
+# go test ./... need nothing but Go, because the real-dolt conformance tests
+# self-skip when the dolt binary is absent. CI therefore installs no dolt and
+# does not gate on those conformance tests.
+#
+# Least privilege: the whole workflow only reads the repository. There is no
+# pull_request_target or workflow_run trigger anywhere here, so a fork or other
+# untrusted pull-request context never receives a token from this workflow.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Superseded runs are cancelled for pull-request ref groups only; a push to a
+  # branch keeps its runs so branch history stays fully verified.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Reproducible pin matching go.mod. Go 1.23 is past upstream security
+          # support and is not in the runner tool-cache, so setup-go downloads
+          # it (network required); the pin is deliberate, not an oversight.
+          go-version: "1.23"
+          cache: true
+
+      - name: make check
+        run: make check
+
+  smoke:
+    name: Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+
+      # GNU make is not preinstalled on windows-latest (the Windows Server 2025
+      # image ships CMake, Ninja, gcc and Git Bash, but no make) and its
+      # presence on macos-latest is not manifest-guaranteed either, so these two
+      # legs re-implement `make smoke` directly instead of calling make.
+      # `shell: bash` is what makes the /dev/null redirects work on Windows.
+      #
+      # Drift warning: the six invocations below and the CGO_ENABLED=0
+      # -trimpath -ldflags="-s -w" flags are a literal copy of the Makefile
+      # `build` + `smoke` targets, which are the canonical definitions. This is
+      # the only second place they exist: the release job calls make directly
+      # and therefore cannot drift. Edit the Makefile and this step together.
+      - name: Build host binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "dist/praector$(go env GOEXE)" ./cmd/praector
+
+      - name: Smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/praector$(go env GOEXE)"
+          "$bin" --version
+          "$bin" --help >/dev/null
+          "$bin" collection pr --help >/dev/null
+          "$bin" task request --help >/dev/null
+          "$bin" profile list >/dev/null
+          "$bin" profile show implement >/dev/null
+          echo "Native smoke checks passed"
