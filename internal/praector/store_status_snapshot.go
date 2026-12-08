@@ -761,7 +761,14 @@ func sqlIDList(ids []string) string {
 // SetCollectionStatus) and refreshes the affected in-memory buckets afterward so
 // the terminal core observes the post-write row set. It emits exactly the same
 // events and performs exactly the same writes as the per-query path.
-func (s *Store) reconcileCollectionSnapshot(sn *collectionSnapshot) {
+//
+// The terminal SetCollectionStatus error is returned (Phase 3.6): the batched
+// `status` renderers deliberately ignore it, exactly as they ignored it while this
+// function returned nothing, while a caller that reconciles a durable graph (the
+// daemon tick through reconcileCollectionBatched) propagates it like the per-query
+// wrapper does. The decision logic itself is untouched — this is error plumbing on
+// the shared core, not a second decide implementation.
+func (s *Store) reconcileCollectionSnapshot(sn *collectionSnapshot) error {
 	cid := S(sn.collection, "id")
 	_, _ = s.repairSupersededReviewLineageFromRows(cid, sn.tasks, &sn.edges)
 	_, flipped, _ := s.reconcileRevisionsFromRows(cid, &sn.openRevisions, sn.tasks, sn.edges)
@@ -780,7 +787,47 @@ func (s *Store) reconcileCollectionSnapshot(sn *collectionSnapshot) {
 	}
 	desired := terminalStateForCollection(sn.collection, sn.tasks, sn.edges, sn.openRevisions, sn.runnable, sn.runningSession, criticRow)
 	if S(sn.collection, "status") != desired {
-		_ = s.SetCollectionStatus(cid, desired, desired == "COMPLETE" || desired == "BLOCKED")
+		if err := s.SetCollectionStatus(cid, desired, desired == "COMPLETE" || desired == "BLOCKED"); err != nil {
+			return err
+		}
 		sn.collection["status"] = desired
 	}
+	return nil
+}
+
+// reconcileCollectionBatched is the batched sibling of
+// Store.UpdateCollectionTerminalState for the daemon's reconcile tick: it loads the
+// collection's rows through ONE loadCollectionRows process and hands them to the very
+// same reconcileCollectionSnapshot the batched `status` path uses, instead of the
+// wrapper's per-query fan-out (RepairSupersededReviewLineage,
+// ReconcileCollectionRevisions, ListTasks, ListCollectionRevisions, RunnableTasks, the
+// conditional HasRunningSession, and — on the COMPLETE-eligible branch only — ListEdges
+// and CriticRevalidationState, which loads its own collection/tasks/edges again).
+//
+// It is the ONLY batched form of that wrapper: the CLI callers (cli.go's acceptance
+// prologue and service.go's `collection show`) keep calling the unchanged per-query
+// wrapper, so no non-scheduler surface can observe a difference. Decisions come from the
+// shared cores, never a fork.
+//
+// Freshness: the caller is expected to load this at the tick tail, after every mid-pass
+// mutation (staging writes and the RefreshWaitingTasks release points), so the snapshot is
+// no staler toward same-tick writes than the per-query reads it replaces. What changes is
+// only the direction the docs sanction: a commit racing the single batched read is
+// observed on the NEXT tick instead of partway through the pass.
+func (s *Store) reconcileCollectionBatched(cid string) (string, error) {
+	snaps, err := s.loadCollectionRows([]string{cid})
+	if err != nil {
+		return "", err
+	}
+	sn := snaps[cid]
+	if sn == nil || sn.collection == nil {
+		// The collection row vanished between the caller's read and this batch. Route
+		// through the per-query wrapper so the "collection not found" error text and the
+		// reference path's behavior stay exactly as they were.
+		return s.UpdateCollectionTerminalState(cid)
+	}
+	if err = s.reconcileCollectionSnapshot(sn); err != nil {
+		return "", err
+	}
+	return S(sn.collection, "status"), nil
 }
