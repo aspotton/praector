@@ -46,9 +46,9 @@ Read-only practical reviewer of the proposed durable work graph. It checks refer
 
 Read-only bounded evidence work. Deterministic fresh research uses current external retrieval, records `as_of`, structured `sources` and `claims`, normative level, claim-to-directive effect, confidence, and classified `verification_oracles`. Those fields are preserved in dependency envelopes and research result digests participate in material-plan staleness.
 
-Critic, plan-review, review, and advise tasks that hit a decisive externally-verifiable uncertainty may submit `status: waiting` with `research_required`; Praector creates a blocking research child and reruns the same durable task after the evidence completes.
+Critic, plan-review, review, and advise tasks that hit a decisive externally-verifiable uncertainty may submit `status: waiting` with `research_required`; Praector creates a blocking research child and reruns the same durable task after the evidence completes. A caller may submit several independent, individually self-contained questions at once; Praector fans each out as its own parallel research child (bounded by an internal per-caller cap of three live children, emitting an `ESCALATION_FANOUT_TRUNCATED` event when the cap truncates) and reruns the caller only once every staged child reaches a terminal `COMPLETE`, reusing the existing `depends_on` AND-barrier rather than any new resume machinery.
 
-The same specialists may submit `status: waiting` with `explore_required` when the decisive gap is answerable from the repository itself; this `EXPLORE_REQUIRED` repository-internal counterpart creates a blocking read-only explore child and reruns the same durable task afterward. It has no capability gate, and only one of `research`/`explore` is used for a given uncertainty.
+The same specialists may submit `status: waiting` with `explore_required` when the decisive gap is answerable from the repository itself; this `EXPLORE_REQUIRED` repository-internal counterpart fans each submitted question out as its own parallel read-only explore child under the same bounded per-caller cap, and reruns the same durable task afterward. It has no capability gate, and only one of `research`/`explore` is used for a given uncertainty.
 
 
 ### `implement`
