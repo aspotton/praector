@@ -273,7 +273,74 @@ jobs:
           # and no release. If main lands but the tag push fails, the next run's
           # guard detects that exact state and refuses to re-bump.
           git push origin "HEAD:refs/heads/main"
-          git push origin "refs/tags/v${TARGET}"
+          # tag_landed_at_head is the SINGLE canonical predicate behind every
+          # "did the tag actually land?" decision below (per-attempt check after a
+          # failed push, the last-chance check). It is SHA-precise, not name-precise:
+          # it asks whether the remote tag v${TARGET} PEELS to the commit that is now
+          # HEAD, so "already exists", "Everything up-to-date" and GitHub's
+          # ref-created-but-push-reported-failure cases all collapse to one answer,
+          # while a same-named tag pointing at a DIFFERENT object reads FALSE. It uses
+          # the same remote-read shape as the guard step above (git ls-remote), made
+          # SHA-precise by comparing the peeled (^{}) ref, falling back to the plain
+          # ref for a lightweight tag. It FAILS CLOSED: an unreachable or unparseable
+          # remote read is FALSE (genuine failure), never "assume landed".
+          tag_landed_at_head() {
+            local out head peeled plain
+            head=$(git rev-parse HEAD 2>/dev/null) || return 1
+            out=$(git ls-remote --tags origin "refs/tags/v${TARGET}" 2>/dev/null) || return 1
+            peeled=$(printf '%s\n' "$out" | awk -v r="refs/tags/v${TARGET}^{}" '$2 == r { print $1; exit }')
+            plain=$(printf '%s\n' "$out" | awk -v r="refs/tags/v${TARGET}" '$2 == r { print $1; exit }')
+            if [ -n "$peeled" ]; then
+              [ "$peeled" = "$head" ]
+            else
+              [ -n "$plain" ] && [ "$plain" = "$head" ]
+            fi
+          }
+          # Bounded retry for the TAG push only (transient ref-creation rejections
+          # usually clear on a second attempt). The main push above is deliberately
+          # NOT retried: a non-fast-forward rejection is not transient. Up to 3
+          # attempts with a short sleep BETWEEN them (literal constants here — no
+          # new inputs, config keys, or env knobs). The push is guarded by `if`
+          # because `set -euo pipefail` is active: a bare `git push` line would abort
+          # the whole step on the FIRST failed attempt, silently defeating the retry.
+          TAG_PUSH_MAX=3
+          TAG_PUSH_SLEEP=3
+          tag_pushed=0
+          for tag_attempt in 1 2 3; do
+            if git push origin "refs/tags/v${TARGET}"; then
+              tag_pushed=1
+              if [ "$tag_attempt" -gt 1 ]; then
+                echo "::notice title=Tag push retried::tag v${TARGET} push succeeded on attempt ${tag_attempt} of ${TAG_PUSH_MAX} after a transient rejection"
+              fi
+              break
+            fi
+            rc=$?
+            # A failed push that nonetheless left the ref at the release commit is
+            # success (covers "already exists" and the ref-created-but-error case).
+            if tag_landed_at_head; then
+              tag_pushed=1
+              echo "::notice title=Tag push self-healed::tag v${TARGET} push reported failure (exit ${rc}) but the ref already resolves to the release commit on origin; continuing to publish"
+              break
+            fi
+            if [ "$tag_attempt" -lt "$TAG_PUSH_MAX" ]; then
+              sleep "$TAG_PUSH_SLEEP"
+            fi
+          done
+          if [ "$tag_pushed" -ne 1 ]; then
+            # Last-chance check after all attempts failed. Continue (exit 0) ONLY
+            # when the canonical predicate is TRUE; never silently.
+            if tag_landed_at_head; then
+              echo "::notice title=Tag push self-healed::tag v${TARGET} push reported failure on all ${TAG_PUSH_MAX} attempts but the ref already resolves to the release commit on origin; continuing to publish"
+            elif git ls-remote --tags origin "refs/tags/v${TARGET}" | grep "refs/tags/v${TARGET}\$"; then
+              # Name exists at a DIFFERENT object: not transient, and --verify-tag
+              # would publish the wrong release. Keep the current failure semantics.
+              echo "::error::tag v${TARGET} exists on origin but does NOT resolve to the release commit $(git rev-parse HEAD) — a same-named divergent tag is not a transient failure. Do not re-dispatch; recover by hand (see docs/OPERATIONS.md)."
+              exit 1
+            else
+              echo "::error::tag v${TARGET} push failed on all ${TAG_PUSH_MAX} attempts and the ref is absent from origin — main is pushed but untagged. Do not re-dispatch; tag that commit and finish by hand (see docs/OPERATIONS.md)."
+              exit 1
+            fi
+          fi
 
       # gh release create is non-atomic (draft, upload assets, publish), so a
       # failure here leaves the tag and the release commit already on origin.
