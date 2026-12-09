@@ -824,6 +824,9 @@ fetches no tags, so `git tag` would tell the job nothing.
   push `version.go` already reads `X`, so a `patch` dispatch would otherwise
   compute `X+1` and quietly move `X`'s changelog section under the wrong tag.
   Refusing here is intentional — recover it by hand rather than re-dispatching.
+  A transient tag-push rejection no longer leaves this state: the tag push is
+  retried and self-heals whenever the ref in fact landed at the release commit,
+  so the half-published shape only survives a persistent failure past the retries.
 - `main` already sets `Version` to the target **and** already carries that
   version's renamed CHANGELOG section, but the tag is missing → abort. (A target
   that merely equals the current `Version` constant with the section still under
@@ -837,9 +840,21 @@ What each crash point means:
 | --- | --- | --- |
 | Anything before the push | `main` and tags untouched | fix and re-dispatch |
 | Rejected `main` push | nothing published | re-dispatch once `main` is current |
-| `main` pushed, tag push failed | release commit on `main`, no tag | tag that commit and finish by hand (below); do **not** re-dispatch |
+| `main` pushed, tag push transiently rejected | release commit on `main`, tag not yet landed | the tag push self-heals: it retries up to 3 times and, when the ref in fact resolves to the release commit on `origin` (an `already exists` outcome or GitHub's ref-created-but-push-reported-failure case), it continues to publish with no manual step. The main push itself is never retried |
+| `main` pushed, tag push failed on all retries | release commit on `main`, no tag | tag that commit and finish by hand (below); do **not** re-dispatch. A same-named tag resolving to a different commit is treated the same way (not transient): the run aborts rather than publish the wrong object |
 | Tag pushed, `main` not | tag exists, `main` unchanged | the guard blocks re-dispatch; merge or reset `main` onto the tagged commit, then publish by hand |
 | Publish failed | commit and tag both on `main` | publish by hand (below) |
+
+Only the **tag** push is wrapped in that bounded retry: the `main` push stays
+single-shot because a non-fast-forward rejection is not transient and retrying it
+could double-publish. The retry's "did it land?" test is one SHA-precise predicate
+— the remote tag must *peel* to the commit now at `HEAD`, not merely exist by name
+— so an `already exists` outcome and GitHub's occasional "ref created but push
+reported failure" both self-heal to a successful continue, while a same-named tag
+pointing at a different object is refused rather than published by
+`gh release create --verify-tag` (which only checks existence). Each self-heal
+path emits a distinct Actions annotation, so a recovered run is still auditable in
+the Actions log.
 
 `gh release create` is itself non-atomic (draft, upload assets, publish), so a
 publish failure can leave a draft or a partial asset set. Recovery is the same
