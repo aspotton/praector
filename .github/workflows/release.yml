@@ -316,8 +316,12 @@ jobs:
                 echo "::notice title=Tag push retried::tag v${TARGET} push succeeded on attempt ${tag_attempt} of ${TAG_PUSH_MAX} after a transient rejection"
               fi
               break
+            else
+              # Capture inside `else`: $? there IS the failed push's exit code.
+              # After `fi`, a false no-else `if` has compound status 0, which
+              # would make the self-heal annotation below always claim "exit 0".
+              rc=$?
             fi
-            rc=$?
             # A failed push that nonetheless left the ref at the release commit is
             # success (covers "already exists" and the ref-created-but-error case).
             if tag_landed_at_head; then
