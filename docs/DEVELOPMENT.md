@@ -424,7 +424,7 @@ Do not reintroduce a manual "move the entries when publishing" commit — the au
 .github/workflows/release.yml   the manual release job described above
 ```
 
-Two maintenance rules follow from these files:
+Three maintenance rules follow from these files:
 
 - **The smoke steps and build flags exist in two places.** The `Makefile` is
   the canonical definition, and the macOS/Windows legs of `ci.yml` re-implement
@@ -440,7 +440,18 @@ Two maintenance rules follow from these files:
   code, CLI, or MCP surface knows about GitHub Actions, and no workflow may add
   a trigger that runs untrusted pull-request code (`pull_request_target`,
   `workflow_run`) or request an extra token scope. The release entry point stays
-  `workflow_dispatch` only.
+   `workflow_dispatch` only.
+- **The bundled Dolt version is pinned, not fetched "latest".** `make
+  release-package` reads a single Dolt version tag and five per-platform sha256
+  digests from `DOLT_VERSION`, builds each download URL from that tag path, and
+  verifies the checksum before anything enters an archive. To bump Dolt, edit
+  the `version=` tag in `DOLT_VERSION` and refresh the five digests from that
+  release; never introduce a `latest` fetch or a second config knob. This adds
+  a network dependency to the release job (public GitHub assets, no new token
+  or permission scope); a fetch/checksum failure aborts fail-loud with no
+  partial archive, so a re-dispatch simply retries. The runtime resolver
+  (`resolveDolt`) reads no Dolt version itself — it only locates a binary via
+  `PRAECTOR_DOLT` → bundled → `PATH`.
 
 ## Documentation maintenance
 

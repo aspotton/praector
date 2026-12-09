@@ -89,7 +89,12 @@ func (s *Store) emitEvent(rec eventRecord) {
 }
 
 func NewStore(cfg GlobalConfig) (*Store, error) {
-	d, err := RequireBinary("dolt")
+	// The resolved dolt path flows through s.Dolt exactly as when this site used
+	// RequireBinary("dolt"); every later read/write/commit/bootstrap subprocess
+	// reuses this field, so the resolver is the single insertion point (docs:
+	// the named dolt resolver). Override/bundled/PATH precedence is centralised
+	// in resolveDolt, not duplicated here.
+	d, err := doltExecutable(cfg)
 	if err != nil {
 		return nil, err
 	}

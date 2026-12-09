@@ -2698,6 +2698,15 @@ func (s *Scheduler) ExecuteTask(taskID string) {
 	env := map[string]string{
 		"PRAECTOR_HOME": s.Cfg.Home, "PRAECTOR_PROJECT_ID": S(task, "project_id"), "PRAECTOR_COLLECTION_ID": S(task, "collection_id"), "PRAECTOR_TASK_ID": taskID, "PRAECTOR_ATTEMPT_ID": S(attempt, "id"), "PRAECTOR_SESSION_ID": S(session, "id"), "PRAECTOR_PROFILE": S(task, "profile"), "PRAECTOR_WORKTREE": workdir,
 	}
+	// Propagate the single dolt-resolver override knob to the worker environment so
+	// a daemon and a worker resolve the dolt binary identically. PRAECTOR_HOME is
+	// already injected (so the $PRAECTOR_HOME/bin bundled candidate is worker-
+	// reachable); PRAECTOR_DOLT must be carried explicitly or an override set on
+	// the daemon would be invisible to a worker's control-plane praector calls.
+	// When unset (the default) nothing is added and resolution is byte-identical.
+	if ov := strings.TrimSpace(os.Getenv("PRAECTOR_DOLT")); ov != "" {
+		env["PRAECTOR_DOLT"] = ov
+	}
 	// The browser grant is derived ONCE here from the single named BrowserGranted
 	// predicate and threaded explicitly to the harness (header + inline config). It is
 	// never read back out of the merged worker process environment, so a stray

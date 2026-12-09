@@ -17,8 +17,10 @@ import (
 //
 // Dolt contract scope: the batched read is a single `dolt sql -r json -q`
 // multi-SELECT built on queryManyLocked (see its contract). The verified
-// document shape (one document per statement, `{}` for an empty member) is pinned
-// to Dolt 2.7.2; the latest release 2.7.3 is contract-unchanged (research C-8).
+// document shape (one document per statement, `{}` for an empty member) was
+// oracle-checked on Dolt 2.7.2 and re-run green against a real 2.8.0 binary —
+// the version now pinned in DOLT_VERSION and bundled into the release archives
+// (research C-8). It is not treated as a permanent cross-version guarantee.
 // Intra-batch consistency rests solely on the OS store lock serializing writers;
 // no BEGIN/transaction is introduced (research C-7). Phase 2 invokes only local
 // dolt sql/add/commit subprocesses and exposes no network/remote/protocol

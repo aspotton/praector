@@ -139,10 +139,15 @@ func latestCollection(store *Store, pid string) (Row, error) {
 	return r[0], nil
 }
 func preflightProjectRuntime(project Row) error {
-	for _, b := range []string{"git", "dolt"} {
-		if _, err := RequireBinary(b); err != nil {
-			return err
-		}
+	if _, err := RequireBinary("git"); err != nil {
+		return err
+	}
+	// Dolt resolves through the named resolver (override/bundled/PATH), matching
+	// the store the run will open. A missing dolt returns the source-enumerating
+	// error so the operator sees what to do.
+	pg, _ := Global()
+	if _, err := doltExecutable(pg); err != nil {
+		return err
 	}
 	cfg := ProjectConfigFromRow(project)
 	if cfg.Harness != "opencode" {

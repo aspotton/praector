@@ -16,6 +16,15 @@ Runtime:
 
 The native executable has no Python runtime dependency. File locking and process-tree cleanup use OS-specific adapters; one scheduler/daemon still owns execution for a given `PRAECTOR_HOME`.
 
+Release archives bundle a pinned Dolt executable as a `bin/dolt` sidecar, so a
+user who installs from a release archive does not need a separate system-wide
+Dolt install. A `go build` / `go run` build and the `windows-arm64` archive
+(which has no upstream Dolt asset yet) still resolve Dolt from `PATH`. Dolt is
+located by one resolver in precedence order — the `PRAECTOR_DOLT` override, then
+the bundled `$PRAECTOR_HOME/bin/dolt` (and a `bin/dolt` next to the running
+executable), then `PATH` — and `praector doctor` reports the resolved path, its
+source (`override` / `bundled` / `PATH`), and its version.
+
 ## Install
 
 Build the host executable from source with Go:
@@ -35,6 +44,12 @@ Or copy `dist/praector` / `dist/praector.exe` to any directory on `PATH`. To pro
 ```bash
 make build-all
 ```
+
+A source build resolves Dolt from `PATH` — install a Dolt 2.x binary and keep it
+on `PATH` (or point `PRAECTOR_DOLT` at it). Installing from a prebuilt release
+archive instead ships a bundled `bin/dolt` sidecar; see
+[Downloading a release](#downloading-a-release) for the canonical install that
+places Dolt in `$PRAECTOR_HOME/bin` so it resolves without `PATH`.
 
 Validate:
 
@@ -59,6 +74,7 @@ Contains:
 state/           Dolt repository
 logs/            attempt logs
 worktrees/       Collection/task worktrees
+bin/dolt         bundled Dolt sidecar when installed from a release archive (optional)
 state.lock       Dolt mutation lock
 scheduler.lock   exclusive scheduler ownership lock
 ```
@@ -778,10 +794,15 @@ The job is a single `ubuntu-latest` run that, in this order:
 3. applies `make release-bump VERSION=X.Y.Z` to the working tree only;
 4. runs `make check` — this **is** the CI for the release commit (see the
    self-trigger note below), then `make build-all` and `make release-package`,
-   which yields the six `praector-X.Y.Z-<os>-<arch>` archives (`.tar.gz` for
-   Linux/macOS, `.zip` for Windows, each containing the binary, `LICENSE`, and
-   `README.md`) plus `SHA256SUMS.txt`, and confirms `sha256sum -c` passes and
-   the built binary reports the tagged version;
+    which yields the six `praector-X.Y.Z-<os>-<arch>` archives (`.tar.gz` for
+    Linux/macOS, `.zip` for Windows, each containing the binary, `LICENSE`, and
+    `README.md`) plus `SHA256SUMS.txt`, and confirms `sha256sum -c` passes and
+    the built binary reports the tagged version. Five of the six archives also
+    carry the pinned Dolt sidecar at `bin/dolt` (`bin/dolt.exe` on Windows) plus
+    its license text as `LICENSES.dolt`; the `windows-arm64` archive is unchanged
+    (no upstream Dolt asset), so packaging a release now needs network access to
+    the public Dolt GitHub release assets (no token). The pinned version and the
+    five per-platform checksums live in `DOLT_VERSION`.
 5. extracts this version's CHANGELOG section;
 6. commits the two changed files as `Release X.Y.Z`, tags that commit `vX.Y.Z`,
    and pushes `main` then the tag — the **final** mutation of the run;
@@ -915,6 +936,13 @@ deferred, not ignored.
   macOS and Windows, because GNU make is not preinstalled on `windows-latest`
   and is not manifest-guaranteed on `macos-latest`. CI installs no dolt: the
   real-dolt conformance tests self-skip when it is absent.
+- `make release-package` fetches the pinned Dolt sidecar from the public GitHub
+  release assets, so the release job needs network to `github.com` (no token,
+  no new permission). The version and the five per-platform sha256 digests are
+  pinned in `DOLT_VERSION`; no path ever fetches Dolt "latest". To bump, edit
+  the `version=` tag there, refresh the five digests from that release, and
+  re-run `make release-package`. A fetch or checksum mismatch fails the step
+  loudly with no partial archive, so a re-dispatch simply retries.
 - `CI` cancels superseded runs for pull-request ref groups only, and both
   workflows keep least-privilege permissions (`contents: read` for CI,
   `contents: write` for release, with no extra scopes and no
@@ -1029,15 +1057,30 @@ A marker decision exempts a collection only when it is collection-scoped to that
 
 ## Troubleshooting
 
-### `Required executable not found on PATH: dolt`
+### `dolt executable not found`
 
-Check the same shell/environment used to invoke Praector:
+Praector resolves Dolt through one named lookup — the `PRAECTOR_DOLT` override,
+then the bundled `$PRAECTOR_HOME/bin/dolt` (and a `bin/dolt` beside the running
+executable), then `PATH` — and when none of those locate a binary it reports the
+sources it attempted. Diagnose from the same shell/environment that invoked
+Praector:
 
 ```bash
-command -v dolt
+praector doctor                 # prints the resolved path, its source, and version
+command -v dolt                 # the PATH candidate
 python -c 'import shutil; print(shutil.which("dolt"))'
-praector doctor
+ls "$PRAECTOR_HOME/bin/dolt"     # the bundled candidate (release installs)
 ```
+
+Fixes, in resolver precedence order:
+
+- set `PRAECTOR_DOLT=/path/to/dolt` to point at a specific binary;
+- install from a release archive, whose `bin/dolt` sidecar can be copied into
+  `$PRAECTOR_HOME/bin` (the canonical release install);
+- add a Dolt 2.x binary to `PATH`.
+
+On `windows-arm64` there is no bundled Dolt (upstream ships no such asset), so
+that platform relies on a `PATH` Dolt until one exists.
 
 ### Reviewer exits without a structured verdict
 

@@ -130,16 +130,33 @@ release-bump:
 # into praector-<X.Y.Z>-<os>-<arch>.{tar.gz,zip} plus a SHA256SUMS.txt covering
 # all six, under $(PKG) (inside the gitignored $(DIST)). Host tar/zip-or-7z and
 # sha256sum only; no goreleaser/nfpm and no new repository dependency.
+#
+# Dolt sidecar (additive): the five dolt-available cells also bundle the pinned
+# Dolt executable as bin/dolt (dolt.exe on windows-amd64) plus its license text
+# as LICENSES.dolt. The single version tag and the five per-platform sha256
+# digests come from DOLT_VERSION, so no path ever fetches Dolt "latest"; the
+# download URL is built from the tag path (dolt-<os>-<arch>.(tar.gz|zip)). This
+# step therefore needs network to github.com (public assets, no token). Only the
+# dolt executable (dolt-<os>-<arch>/bin/dolt) and LICENSES enter the archive; the
+# rest of the upstream tree is extracted to a temp cache and discarded. The
+# windows-arm64 cell has no upstream asset and is left byte-identical, relying
+# on the documented PATH fallback.
+#
+# Bump procedure: edit the `version=` tag in DOLT_VERSION, refresh the five
+# sha256 digests from that release's assets, re-run `make release-package`.
 release-package: build-all
 	@set -eu; \
 	target="$$VERSION"; \
 	printf '%s\n' "$$target" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || { \
 		echo "release-package: VERSION='$$target' is not a clean X.Y.Z" >&2; exit 1; }; \
-	for f in LICENSE README.md; do \
+	for f in LICENSE README.md DOLT_VERSION; do \
 		test -f "$$f" || { echo "release-package: $$f not found" >&2; exit 1; }; \
 	done; \
 	out="$$PKG"; \
 	rm -rf "$$out"; mkdir -p "$$out"; \
+	dtag=$$(grep -E '^[[:space:]]*version=' DOLT_VERSION | head -n1 | cut -d= -f2 | tr -d '[:space:]'); \
+	test -n "$$dtag" || { echo "release-package: DOLT_VERSION has no version= line" >&2; exit 1; }; \
+	cache="$$out/.dolt-cache"; rm -rf "$$cache"; mkdir -p "$$cache"; \
 	for spec in $(PLATFORMS); do \
 		os="$${spec%%:*}"; arch="$${spec##*:}"; \
 		exe=""; case "$$os" in windows) exe=".exe";; esac; \
@@ -149,6 +166,38 @@ release-package: build-all
 		rm -rf "$$out/$$dir"; mkdir -p "$$out/$$dir"; \
 		cp "$$src" "$$out/$$dir/praector$$exe"; \
 		cp LICENSE README.md "$$out/$$dir/"; \
+		case "$$os/$$arch" in \
+		  windows/arm64) : ;; \
+		  *) \
+		    key="$$os-$$arch"; \
+		    want=$$(grep -E "^$$key=" DOLT_VERSION | head -n1 | cut -d= -f2 | tr -d '[:space:]'); \
+		    test -n "$$want" || { echo "release-package: no dolt sha256 pinned for $$key" >&2; exit 1; }; \
+		    case "$$os" in windows) ext=zip;; *) ext=tar.gz;; esac; \
+		    asset="dolt-$$key"; \
+		    blob="$$cache/$$asset.$$ext"; \
+		    url="https://github.com/dolthub/dolt/releases/download/$$dtag/$$asset.$$ext"; \
+		    if command -v curl >/dev/null 2>&1; then curl -fL --retry 3 -sS -o "$$blob" "$$url"; \
+		    elif command -v wget >/dev/null 2>&1; then wget -q -O "$$blob" "$$url"; \
+		    else echo "release-package: neither curl nor wget available to fetch dolt $$dtag" >&2; exit 1; fi; \
+		    if command -v sha256sum >/dev/null 2>&1; then got=$$(sha256sum "$$blob" | cut -d' ' -f1); else got=$$(shasum -a 256 "$$blob" | cut -d' ' -f1); fi; \
+		    test "$$got" = "$$want" || { echo "release-package: dolt $$key sha256 mismatch (got $$got want $$want)" >&2; exit 1; }; \
+		    x="$$cache/x-$$key"; rm -rf "$$x"; mkdir -p "$$x"; \
+		    case "$$ext" in \
+		      tar.gz) tar -xzf "$$blob" -C "$$x";; \
+		      zip) if command -v unzip >/dev/null 2>&1; then unzip -q "$$blob" -d "$$x"; \
+		           elif command -v 7z >/dev/null 2>&1; then 7z x -y -o"$$x" "$$blob" >/dev/null; \
+		           elif command -v python3 >/dev/null 2>&1; then python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$$blob" "$$x"; \
+		           else echo "release-package: no zip extractor (unzip/7z/python3) for $$key" >&2; exit 1; fi;; \
+		    esac; \
+		    test -f "$$x/$$asset/bin/dolt$$exe" || { echo "release-package: dolt $$key archive missing bin/dolt$$exe" >&2; exit 1; }; \
+		    test -f "$$x/$$asset/LICENSES" || { echo "release-package: dolt $$key archive missing LICENSES" >&2; exit 1; }; \
+		    mkdir -p "$$out/$$dir/bin"; \
+		    cp "$$x/$$asset/bin/dolt$$exe" "$$out/$$dir/bin/dolt$$exe"; \
+		    cp "$$x/$$asset/LICENSES" "$$out/$$dir/LICENSES.dolt"; \
+		    chmod 0755 "$$out/$$dir/bin/dolt$$exe"; \
+		    rm -rf "$$x"; \
+		  ;; \
+		esac; \
 		( cd "$$out" && \
 			if [ "$$os" = windows ]; then \
 				rm -f "$$dir.zip"; \
@@ -160,6 +209,7 @@ release-package: build-all
 			fi ); \
 		rm -rf "$$out/$$dir"; \
 	done; \
+	rm -rf "$$cache"; \
 	if command -v sha256sum >/dev/null 2>&1; then hasher="sha256sum"; else hasher="shasum -a 256"; fi; \
 	( cd "$$out" && rm -f SHA256SUMS.txt && $$hasher praector-$$target-*.tar.gz praector-$$target-*.zip > SHA256SUMS.txt ); \
-	echo "release-package: six archives + SHA256SUMS.txt written to $$out"
+	echo "release-package: six archives + SHA256SUMS.txt written to $$out (five with a bin/dolt sidecar from $$dtag)"

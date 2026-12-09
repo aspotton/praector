@@ -195,6 +195,10 @@ jobs:
       - name: Cross-build the release matrix
         run: make build-all
 
+      # This step now also fetches the pinned Dolt sidecar (see DOLT_VERSION) from
+      # github.com release assets — public downloads, so no token is needed and no
+      # new repository permission is introduced. Packaging fails loudly on a fetch
+      # or checksum mismatch with no partial archive; a re-dispatch simply retries.
       - name: Package the release assets
         env:
           TARGET: ${{ steps.target.outputs.version }}
