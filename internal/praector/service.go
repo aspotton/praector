@@ -1688,7 +1688,15 @@ func (s *Service) Init(ctx context.Context, in InitInput) (InitOutput, error) {
 	if e != nil {
 		return InitOutput{}, e
 	}
-	if _, e = RequireBinary("dolt"); e != nil {
+	// Route the Init dolt gate through the same named resolver as the store so a
+	// bundled or overridden dolt satisfies the gate exactly as NewStore (called
+	// below via newStore) will resolve it. An empty s.cfg (the bare-Service CLI
+	// init path) falls back to Global(), matching newStore's own config source.
+	dg := s.cfg
+	if dg.Home == "" {
+		dg, _ = Global()
+	}
+	if _, e = doltExecutable(dg); e != nil {
 		return InitOutput{}, e
 	}
 	rootArgs := []string{git, "rev-parse", "--show-toplevel"}
@@ -1820,7 +1828,27 @@ func (s *Service) Doctor(ctx context.Context, in DoctorInput) (DoctorOutput, err
 			out.Failures++
 		}
 	}
+	// The dolt line goes through the named resolver so the report matches the
+	// binary the store actually uses (override/bundled/PATH) and adds its source
+	// and version. git/opencode keep the plain RequireBinary path unchanged.
+	dg := s.cfg
+	if dg.Home == "" {
+		dg, _ = Global()
+	}
 	for _, b := range []string{"git", "dolt", "opencode"} {
+		if b == "dolt" {
+			p, src, e := resolveDolt(dg)
+			if e != nil {
+				add("fail", fmt.Sprintf("dolt: %v", e))
+				continue
+			}
+			if v := doltVersion(ctx, p); v != "" {
+				add("ok", fmt.Sprintf("dolt: %s (source: %s, version: %s)", p, src, v))
+			} else {
+				add("ok", fmt.Sprintf("dolt: %s (source: %s)", p, src))
+			}
+			continue
+		}
 		if p, e := RequireBinary(b); e == nil {
 			add("ok", fmt.Sprintf("%s: %s", b, p))
 		} else {

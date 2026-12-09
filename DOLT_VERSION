@@ -1,0 +1,23 @@
+# Pinned Dolt release bundled into Praector release archives as a bin/dolt sidecar.
+#
+# This file is the single source of truth consumed by `make release-package`.
+# No pipeline step may ever fetch Dolt "latest": to bump, edit `version` below
+# and refresh the five per-platform sha256 digests, then re-run packaging.
+#
+# Download URLs are built from the tag path only
+# (https://github.com/dolthub/dolt/releases/download/<version>/dolt-<os>-<arch>.(tar.gz|zip));
+# the version is never part of the archive filename. There is no windows-arm64
+# Dolt asset, so that one Praector archive ships without a bundled sidecar and
+# relies on the documented PATH fallback.
+#
+# Dolt is licensed under Apache-2.0; redistribution in the archives requires
+# shipping its license text, extracted alongside the sidecar as LICENSES.dolt.
+version=v2.8.0
+
+# GitHub per-asset sha256 digests (transport-integrity hash of the stored
+# asset, verified against before anything is placed into a Praector archive).
+linux-amd64=7114cbaca2e6cfbb55125e02107063848efd126e4ce680fdbd5313171290215f
+linux-arm64=d9c5e05565516cf0ba6d7189d7808b9cb390390ae78d4b9519a692dcf8d042fb
+darwin-amd64=101748ea3fe8197f92fa3e9cc9cf9810d78c1ebb24ab423b4b017cdc4f05163c
+darwin-arm64=e85f2a2015deb49c20150dc0ecbcafe337b0281c400dc4b17262088c61dfdfe1
+windows-amd64=dd7fcf150c5ccf29a169d65bacd2841acb485d909257ec15d2feaa0630675e2c
