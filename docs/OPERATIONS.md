@@ -48,7 +48,7 @@ make build-all
 A source build resolves Dolt from `PATH` — install a Dolt 2.x binary and keep it
 on `PATH` (or point `PRAECTOR_DOLT` at it). Installing from a prebuilt release
 archive instead ships a bundled `bin/dolt` sidecar; see
-[Downloading a release](#downloading-a-release) for the canonical install that
+[Downloading a release](../README.md#downloading-a-release) for the canonical install that
 places Dolt in `$PRAECTOR_HOME/bin` so it resolves without `PATH`.
 
 Validate:
