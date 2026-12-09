@@ -103,7 +103,7 @@ praector doctor
 Checks:
 
 - `git`;
-- `dolt`;
+- `dolt` — reports the resolved absolute path of the dolt binary, its source (`override` / `bundled` / `PATH`, as resolved by the named resolver), and its version, e.g. `dolt: /home/you/.praector/bin/dolt (source: bundled, version: 2.8.0)`; the version suffix is omitted when the `dolt version` probe returns nothing;
 - `opencode` on PATH;
 - Dolt state bootstrap;
 - project marker/registration when present;
