@@ -56,7 +56,9 @@ Requirements at runtime:
 
 - Linux or macOS (tested); Windows builds are available but runtime validation/support is still being completed
 - Git
-- Dolt 2.x
+- Dolt 2.x — bundled as a `bin/dolt` sidecar in the release archives, so release
+  installs need no separate Dolt; a `go build` / `go run` build and the
+  `windows-arm64` archive resolve Dolt from `PATH` (or `PRAECTOR_DOLT`)
 - OpenCode
 - GitHub CLI (`gh`) only when using `praector collection pr`
 
@@ -219,14 +221,25 @@ smoke checks on macOS and Windows.
 Each release publishes six per-platform archives plus `SHA256SUMS.txt` on the
 GitHub Releases page: `praector-<version>-<os>-<arch>` as `.tar.gz` for Linux
 and macOS and `.zip` for Windows. Every archive contains the binary plus
-`LICENSE` and `README.md`.
+`LICENSE` and `README.md`. Five of the six also bundle the pinned Dolt
+executable at `bin/dolt` (`bin/dolt.exe` on Windows) with its license text as
+`LICENSES.dolt`, so release users get Dolt without a separate install; the
+`windows-arm64` archive has no upstream Dolt asset and uses a `PATH` Dolt.
+
+Install the binary and place the bundled Dolt where the resolver's `$PRAECTOR_HOME/bin`
+candidate finds it (the default `$PRAECTOR_HOME` is `~/.praector`):
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 tar -xzf praector-<version>-linux-amd64.tar.gz
+install -d ~/.praector/bin
 install -m 0755 praector-<version>-linux-amd64/praector ~/.local/bin/praector
+install -m 0755 praector-<version>-linux-amd64/bin/dolt ~/.praector/bin/dolt
 ```
 
+Running the binary directly from the extracted directory also works without any
+copy step, because Praector checks for a `bin/dolt` sibling of the executable.
+Point `PRAECTOR_DOLT` at a specific binary to override resolution entirely.
 Windows archives contain `praector.exe`. See
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for the full operator procedure,
 re-run semantics, and manual recovery when a release stops partway.

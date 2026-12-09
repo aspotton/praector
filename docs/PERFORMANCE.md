@@ -377,7 +377,7 @@ event). This is a read-path refactor, not a behavior change.
   from the batched snapshot with zero writes (no lineage repair, no revision satisfy, no
   status flip, no `dolt add`/`commit`).
 
-The Dolt contract scope is pinned to 2.7.2 (latest 2.7.3 contract-unchanged); the batched
+The Dolt contract scope was pinned to 2.7.2 and re-run green against a real 2.8.0 binary (the version now bundled via `DOLT_VERSION`); the batched
 read introduces no BEGIN/transaction (intra-batch consistency is the OS store lock, the
 documented invariant). The Phase-2 threat-model/external-conformance classifier gates are
 waived via a durable decision — the change touches only local `dolt sql`/`add`/`commit`
@@ -428,7 +428,7 @@ Phase 3.5 moves that walk onto rows instead of subprocesses, reusing the Phase 2
 - `Scheduler.observeAcceptanceReadiness` loads **one** snapshot per swept Collection and passes it to both `acceptanceBlockReasonFromRows` and the new `materialFingerprintFromRows`, so the fingerprint costs zero additional reads instead of its own tasks/edges pair;
 - the snapshot statement prefix stays byte-identical to Phase 2's `collectionSnapshotStatements` (statements 0..9), with the extra decisions and per-collection events-LIMIT-200 statements appended at the **tail** so the shared `status` path is untouched. One deviation is recorded rather than glossed: the appended decisions statement resolves `project_id` through `project_id IN (SELECT project_id FROM collections WHERE id=…)` because the batch cannot know the project id before reading `collections`; membership is identical and never wider than `ListDecisions`'s.
 
-Consistency comes from the store file lock, as elsewhere — no `START TRANSACTION`/`COMMIT`, no `-b`, no `-r jsonl`/`-f file`/server mode, and Dolt 2.7.x only.
+Consistency comes from the store file lock, as elsewhere — no `START TRANSACTION`/`COMMIT`, no `-b`, no `-r jsonl`/`-f file`/server mode, and Dolt 2.x only (the JSONL document shape is verified on 2.7.2 and re-run green on the pinned 2.8.0).
 
 #### Live verification (post-landing, real user store)
 
@@ -717,7 +717,7 @@ live in `internal/praector/status_snapshot_test.go`:
   state unchanged with zero write `dolt sql`;
 - `TestStatusReadCountConstantVsCollectionCount` / `TestStatusSingleAndNoReconcileReadCount`:
   the constant-vs-count and single-collection / `--no-reconcile` read-count figures above;
-- `TestBatchedDocumentShapeAgainstRealDolt`: a real-Dolt 2.7.2 oracle that the batched
+- `TestBatchedDocumentShapeAgainstRealDolt`: a real-Dolt oracle (run on 2.7.2, re-run green on the pinned 2.8.0) that the batched
   `dolt sql -r json -q` multi-SELECT document shape (one document per statement, `{}` for an
   empty mid-batch member) decodes identically to the standalone reads.
 
@@ -816,7 +816,7 @@ Methodology and environment:
 - PATH-shim wrapping of every Dolt invocation, forwarding to the real binary; totals read with `grep -c '^sql'` plus the `dolt add`/`commit` processes (per the Reproduction methodology above).
 - Installed `praector 0.2.5` binary; `main` commit `5c12bff6`; Dolt `2.7.2`; the live user store; a normal `praector daemon` running during measurement.
 - Caveat: `praector status` is not purely read-only — its terminal-state reconciliation can write durable state, so a `status` capture may include terminal-state Dolt `add`/`commit` writes. Read these as realistic operational measurements, not immutable snapshots.
-- Determinism/ordering claims below are scoped to **Dolt 2.7.x** (verified on `2.7.2`); they are not a permanent cross-version guarantee.
+- Determinism/ordering claims below are scoped to **Dolt 2.x** (measured on `2.7.2`; the JSONL document shape re-verified on the pinned `2.8.0`); they are not a permanent cross-version guarantee.
 
 Observed live totals and wall times:
 

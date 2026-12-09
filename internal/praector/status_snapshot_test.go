@@ -499,7 +499,8 @@ func TestStatusSingleAndNoReconcileReadCount(t *testing.T) {
 	t.Logf("single-collection status: %d dolt sql total (%d write); --no-reconcile: %d dolt sql (%d write)", singleReads, singleWrites, nrReads, nrWrites)
 }
 
-// TestBatchedDocumentShapeAgainstRealDolt is the real-dolt 2.7.2 oracle for the
+// TestBatchedDocumentShapeAgainstRealDolt is the real-dolt oracle (verified on
+// 2.7.2 and re-run green against a real 2.8.0 binary) for the
 // batched `dolt sql -r json -q` multi-SELECT document shape (research C-10): the
 // loader's document shape must be one document per statement, `{}` decoding to an
 // empty Rows mid-batch, validated against the installed real binary rather than
