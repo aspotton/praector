@@ -67,10 +67,11 @@ func (s *Server) serveStreamable(w http.ResponseWriter, r *http.Request) {
 
 // serveSSE handles a GET on the endpoint. A client that does not advertise
 // text/event-stream receives the historical 405 (so the POST-only surface is
-// unchanged for non-streaming clients); one that does must satisfy the same
-// MCP-Protocol-Version gate POST enforces before a single byte is written, and is
-// then handed to the injected StreamHandler. When no StreamHandler is wired the
-// endpoint keeps returning 405 for every GET.
+// unchanged for non-streaming clients); one that does gets the stream only when
+// it names the implemented revision in MCP-Protocol-Version; when it sends no
+// header at all the endpoint answers 405 ("no SSE stream") instead of 400, and
+// is otherwise handed to the injected StreamHandler. When no StreamHandler is
+// wired the endpoint keeps returning 405 for every GET.
 func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request) {
 	if !acceptsEventStream(r) {
 		w.Header().Set("Allow", http.MethodPost+", OPTIONS")
@@ -78,10 +79,20 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Unlike POST (where initialize may omit the header because a body names the
-	// version), a GET carries no JSON-RPC body, so the version header is required
-	// unconditionally before any stream is opened. Nothing is written on refusal.
+	// version), a GET carries no JSON-RPC body. The official Streamable-HTTP
+	// clients open this OPTIONAL stream at connect time, before initialize has
+	// negotiated a version, so they send no header yet — and per the 2025-06-18
+	// contract a GET is answered either with a stream or with 405. A missing
+	// header is therefore refused with 405 (benign "no SSE stream": clients keep
+	// working over POST), while a present-but-unsupported revision stays a 400,
+	// matching POST's header gate. Nothing is written on either refusal.
 	if v := r.Header.Get(ProtocolVersionHeader); v != ProtocolVersion {
-		http.Error(w, fmt.Sprintf("invalid or missing %s header (want %s)", ProtocolVersionHeader, ProtocolVersion), http.StatusBadRequest)
+		if v == "" {
+			w.Header().Set("Allow", http.MethodPost+", OPTIONS")
+			http.Error(w, "no SSE stream without a negotiated "+ProtocolVersionHeader+"; POST JSON-RPC to "+EndpointPath, http.StatusMethodNotAllowed)
+			return
+		}
+		http.Error(w, fmt.Sprintf("invalid %s header (want %s)", ProtocolVersionHeader, ProtocolVersion), http.StatusBadRequest)
 		return
 	}
 	if s.Streams == nil {

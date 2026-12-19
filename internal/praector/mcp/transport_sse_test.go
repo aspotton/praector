@@ -71,10 +71,12 @@ func get(t *testing.T, ts *httptest.Server, accept, version, origin string, setV
 }
 
 // TestGETSecurityEqualsPOST proves the loopback-authority gate and the
-// MCP-Protocol-Version header requirement are enforced on the GET path exactly as
-// on POST: a foreign Host/Origin, a literal-null/opaque Origin, and a missing or
-// wrong version header are refused with NOTHING written to a stream (the
-// StreamHandler is never invoked).
+// MCP-Protocol-Version header gate are enforced on the GET path with NOTHING
+// written to a stream (the StreamHandler is never invoked): a foreign Host/Origin
+// and a literal-null/opaque Origin are 403, a wrong version header is 400, and a
+// MISSING version header (the pre-negotiation connect-time GET of official SDK
+// clients) is the spec-legitimate 405 "no SSE stream" refusal rather than a
+// fatal 400, so streamable clients still connect over POST.
 func TestGETSecurityEqualsPOST(t *testing.T) {
 	srv, stream, _ := newStreamingServer()
 	ts := httptest.NewServer(srv.Handler())
@@ -93,12 +95,14 @@ func TestGETSecurityEqualsPOST(t *testing.T) {
 	if resp, b := get(t, ts, "text/event-stream", ProtocolVersion, "null", true); resp.StatusCode != http.StatusForbidden || stream.invoked.Load() || bodyHasData(b) {
 		t.Fatalf("GET null Origin: want 403/no-write, got %d invoked=%v body=%q", resp.StatusCode, stream.invoked.Load(), b)
 	}
-	// Missing version header on an SSE GET is refused with nothing written.
+	// Missing version header on an SSE GET (pre-negotiation client) is refused
+	// with 405 "no SSE stream" and nothing written, so SDK clients keep working.
 	reset()
-	if resp, b := get(t, ts, "text/event-stream", "", "", false); resp.StatusCode != http.StatusBadRequest || stream.invoked.Load() || bodyHasData(b) {
-		t.Fatalf("GET missing header: want 400/no-write, got %d invoked=%v body=%q", resp.StatusCode, stream.invoked.Load(), b)
+	if resp, b := get(t, ts, "text/event-stream", "", "", false); resp.StatusCode != http.StatusMethodNotAllowed || stream.invoked.Load() || bodyHasData(b) {
+		t.Fatalf("GET missing header: want 405/no-write, got %d invoked=%v body=%q", resp.StatusCode, stream.invoked.Load(), b)
 	}
-	// Wrong version header on an SSE GET is refused with nothing written.
+	// Wrong (unsupported, present) version header on an SSE GET is a 400, matching
+	// POST's header gate, with nothing written.
 	reset()
 	if resp, b := get(t, ts, "text/event-stream", "2024-11-05", "", true); resp.StatusCode != http.StatusBadRequest || stream.invoked.Load() || bodyHasData(b) {
 		t.Fatalf("GET wrong header: want 400/no-write, got %d invoked=%v body=%q", resp.StatusCode, stream.invoked.Load(), b)

@@ -401,20 +401,27 @@ Behaviour and guarantees:
 - A `GET` is authorized **identically to POST**: the loopback-authority gate
   (`internal/praector/mcp/transport.go:42-45`) and the `MCP-Protocol-Version`
   header requirement (`internal/praector/mcp/transport.go:72-74`) are enforced
-  before a single byte is written (a `GET` has no JSON-RPC body, so its version
-  header is required unconditionally, unlike POST's `initialize` header
-  exemption). The **complete GET refusal set** is:
+  before a single byte is written (a `GET` has no JSON-RPC body; unlike POST's
+  `initialize` header exemption its version gate refuses by status code: a
+  present-but-wrong revision is a 400, a missing header is the spec's 405
+  no-stream refusal, never a stream). The **complete GET refusal set** is:
   - **405** Method Not Allowed — a `GET` whose `Accept` header excludes SSE (an
     empty header, or one naming only non-SSE media types; `*/*` and `text/*`
-    count as advertising and open the stream), or any `GET` while no
-    `StreamHandler` is wired;
+    count as advertising and open the stream), any `GET` while no
+    `StreamHandler` is wired, or a `GET` carrying **no** `MCP-Protocol-Version`
+    header at all — the connect-time stream official SDK clients open before
+    `initialize` has negotiated a version; 405 is the 2025-06-18 "this server
+    offers no SSE stream" answer, so such clients still connect and work fully
+    over POST, they simply do not receive the observation stream;
   - **403** Forbidden — a foreign or literal-null/opaque `Origin` or a
     non-loopback `Host`. This is Praector's fail-closed policy layered on top of
     the socket-bind gate (DNS-rebinding / cross-origin defense). The Origin
     requirement itself matches the **2025-11-25** revision strengthening, or
     Praector's own policy, not a 2025-06-18 mandate;
-  - **400** Bad Request — a missing or wrong `MCP-Protocol-Version` header, per
-    the 2025-06-18 Streamable-HTTP contract;
+  - **400** Bad Request — a `GET` whose `MCP-Protocol-Version` header names a
+    revision this server does not implement, per the 2025-06-18
+    Streamable-HTTP contract (on POST the same gate also refuses a *missing*
+    header outside `initialize`);
   - **503** Service Unavailable — `http.StatusServiceUnavailable` with body
     `too many event streams`, returned by a single shared code path when either
     the concurrent-stream cap is reached **or** the hub is closed during daemon
