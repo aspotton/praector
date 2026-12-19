@@ -490,6 +490,159 @@ func (s *Store) assertDependencyTasksInCollectionLocked(cid string, taskIDs []st
 	return nil
 }
 
+// currentSupersededEndpoints is the SINGLE named successor-resolution helper for the
+// ordering-substitution seams: given a set of task ids and the collection's superseded_by
+// adjacency (an id maps to its DIRECT replacement ids), it returns the sorted, de-duplicated
+// set of current chain endpoints those ids resolve to. A superseded id (has an outgoing
+// superseded_by edge) resolves to the terminal node(s) at the far end of the chain — the
+// task(s) that are no longer SUPERSEDED, regardless of their status (a RUNNING replacement is
+// a legitimate ordering successor, so no COMPLETE filter is applied here). An id that is
+// itself current (no superseded_by edge) resolves to itself, so passing an all-current dep
+// set through this helper is a no-op. Every creation/repair seam that must replace a
+// SUPERSEDED dependency funnels through this ONE definition so a superseded dependency can
+// never be resolved differently at two points (the store's CreateTask chokepoint,
+// Store.AddDependency, and the extended repairSupersededReviewLineageFromRows sweep).
+//
+// The walk is bounded by supersedeWalkBound and uses a visited set, so a pathological or
+// self-referential supersede chain can never loop, and it expands adjacency in sorted order so
+// the surviving set is deterministic (research C4 — never Dolt's implicit scan order). When the
+// bound is hit before an endpoint is reached, truncated is true and the result is meaningless:
+// the caller must then RETAIN the original edge (never drop ordering) and let the starvation
+// observer name it.
+//
+// Ordering substitution ONLY. Scheduler.supersededCurrentImplements (a COMPLETE-implement
+// descendant filter) and Scheduler.escalationHatchCallerSet (hatch-child materialization
+// identity) are deliberately separate, status/purpose-specific walks per DEC-c627136b07 and do
+// NOT route through here; neither may be silently folded in, because doing so would change
+// repairOriginalImplementations Shape-3 or the hatch set with behavior unrelated to ordering.
+//
+// Failure mode this closes (COL-32a11c4bb9): a post-repair review T-54c0a2456f was READY forever
+// because a depends_on edge pointed at superseded implement T-42955fdf37 instead of its COMPLETE
+// replacement T-3ba65f8710, so RunnableTasks (dep.status=COMPLETE) never dispatched it.
+func currentSupersededEndpoints(startIDs []string, next map[string][]string) ([]string, bool) {
+	out := []string{}
+	truncated := false
+	for _, s0 := range uniqueStrings(startIDs) {
+		eps, tr := currentSupersededEndpoint(s0, next)
+		truncated = truncated || tr
+		out = append(out, eps...)
+	}
+	sort.Strings(out)
+	return uniqueStrings(out), truncated
+}
+
+// currentSupersededEndpoint is the single-start walk behind currentSupersededEndpoints. It
+// resolves one id to its current endpoint(s): a current id maps to itself; a superseded id maps
+// to the terminal node(s) of its superseded_by chain, visited-set cycle-safe and bounded.
+func currentSupersededEndpoint(start string, next map[string][]string) ([]string, bool) {
+	if start == "" {
+		return nil, false
+	}
+	if len(next[start]) == 0 {
+		return []string{start}, false
+	}
+	seen := map[string]bool{start: true}
+	queue := []string{start}
+	eps := []string{}
+	steps := 0
+	for len(queue) > 0 {
+		if steps > supersedeWalkBound {
+			return nil, true
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		steps++
+		nx := append([]string{}, next[cur]...)
+		sort.Strings(nx)
+		if len(nx) == 0 {
+			eps = append(eps, cur)
+			continue
+		}
+		for _, n := range nx {
+			if n != "" && !seen[n] {
+				seen[n] = true
+				queue = append(queue, n)
+			}
+		}
+	}
+	sort.Strings(eps)
+	if len(eps) == 0 {
+		// A superseded start whose whole reachable chain is superseded (e.g. a cyclic
+		// superseded_by set) has NO current endpoint: report it unresolved (truncated) so the
+		// caller RETAINS the original edge rather than silently dropping ordering.
+		return nil, true
+	}
+	return uniqueStrings(eps), false
+}
+
+// supersededAdjacencyFromRows projects the superseded_by successor adjacency (id -> sorted
+// direct-replacement ids) from an already-loaded edge set, so a caller holding a snapshot (the
+// self-heal sweep) reuses currentSupersededEndpoints without an extra read.
+func supersededAdjacencyFromRows(edges Rows) map[string][]string {
+	next := map[string][]string{}
+	for _, e := range edges {
+		if S(e, "relation") == "superseded_by" {
+			next[S(e, "from_task_id")] = append(next[S(e, "from_task_id")], S(e, "to_task_id"))
+		}
+	}
+	for id := range next {
+		sort.Strings(next[id])
+	}
+	return next
+}
+
+// supersededAdjacencyLocked reads one collection's superseded_by edges (explicitly ordered,
+// research C4) under the caller's state lock and projects the successor adjacency. It is a
+// store-level read so CreateTask needs no Scheduler dependency to substitute at the chokepoint.
+func (s *Store) supersededAdjacencyLocked(cid string) (map[string][]string, error) {
+	rows, err := s.queryLocked("SELECT from_task_id,to_task_id,relation FROM task_edges WHERE collection_id=" + SQLLiteral(cid) + " AND relation='superseded_by' ORDER BY from_task_id,to_task_id")
+	if err != nil {
+		return nil, err
+	}
+	return supersededAdjacencyFromRows(rows), nil
+}
+
+// supersededAdjacency is the standalone (locking-own-read) variant of
+// supersededAdjacencyLocked for seams like Store.AddDependency that are not already inside the
+// state lock. It must NOT be called from a context that already holds the lock (use the Locked
+// variant there), because Query takes the same non-reentrant lock as AddEdge/Mutate.
+func (s *Store) supersededAdjacency(cid string) (map[string][]string, error) {
+	rows, err := s.Query("SELECT from_task_id,to_task_id,relation FROM task_edges WHERE collection_id=" + SQLLiteral(cid) + " AND relation='superseded_by' ORDER BY from_task_id,to_task_id")
+	if err != nil {
+		return nil, err
+	}
+	return supersededAdjacencyFromRows(rows), nil
+}
+
+// supersededSubstitution applies the one helper to a dependency set, returning the substituted
+// set (SUPERSEDED deps replaced by their current endpoints, deduplicated against entries already
+// present) and whether anything changed. truncated is true when a walk exceeded its bound, in
+// which case the caller must retain the original set rather than trust the result.
+func supersededSubstitution(deps []string, next map[string][]string) (subbed []string, changed, truncated bool) {
+	if len(next) == 0 {
+		return deps, false, false
+	}
+	subbed, truncated = currentSupersededEndpoints(deps, next)
+	return subbed, !sameStringSet(deps, subbed), truncated
+}
+
+func sameStringSet(a, b []string) bool {
+	as, bs := uniqueStrings(a), uniqueStrings(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	set := map[string]bool{}
+	for _, x := range as {
+		set[x] = true
+	}
+	for _, x := range bs {
+		if !set[x] {
+			return false
+		}
+	}
+	return true
+}
+
 // repairLegacyDependencyCyclesLocked is the standalone/scheduler-time cycle
 // repair. Its per-collection task read is explicitly ordered (ORDER BY
 // created_at,id) — the collection-scoped equivalent of the batched bootstrap
@@ -1117,6 +1270,7 @@ func (s *Store) CreateTask(o CreateTaskOptions) (Row, bool, error) {
 	created := false
 	taskID := ""
 	var baselineEvt string
+	var supersedeSubCycle bool
 	err := s.withLock(func() error {
 		dependencyRefs := append([]string{}, deps...)
 		if o.BlockingCallerTaskID != "" {
@@ -1139,23 +1293,53 @@ func (s *Store) CreateTask(o CreateTaskOptions) (Row, bool, error) {
 		} else {
 			taskID = MakeID("T")
 		}
-		prospective := [][2]string{}
-		for _, d := range deps {
-			prospective = append(prospective, [2]string{d, taskID})
-		}
-		if o.BlockingCallerTaskID != "" && (len(existing) == 0 || S(existing[0], "status") != TaskComplete) {
-			prospective = append(prospective, [2]string{taskID, o.BlockingCallerTaskID})
-		}
 		var implementRows Rows
 		if o.GateImplementTasks {
 			implementRows, err = s.queryLocked("SELECT id FROM tasks WHERE collection_id=" + SQLLiteral(o.CollectionID) + " AND profile='implement' AND status NOT IN ('CANCELLED','SUPERSEDED','COMPLETE')")
 			if err != nil {
 				return err
 			}
-			for _, r := range implementRows {
-				prospective = append(prospective, [2]string{taskID, S(r, "id")})
+		}
+		// buildProspective is the single prospective-dep-set builder so the supersede
+		// substitution decision below and the real acyclicity assert always evaluate the SAME
+		// edge set: depends_on deps -> taskID, the blocking caller edge, and the gate-implement
+		// edges. Keeping one builder prevents the substituted-set check from drifting from the
+		// set actually inserted (the depends_on INSERT loop below still reads `deps`).
+		buildProspective := func(depSet []string) [][2]string {
+			pr := [][2]string{}
+			for _, d := range depSet {
+				pr = append(pr, [2]string{d, taskID})
+			}
+			if o.BlockingCallerTaskID != "" && (len(existing) == 0 || S(existing[0], "status") != TaskComplete) {
+				pr = append(pr, [2]string{taskID, o.BlockingCallerTaskID})
+			}
+			if o.GateImplementTasks {
+				for _, r := range implementRows {
+					pr = append(pr, [2]string{taskID, S(r, "id")})
+				}
+			}
+			return pr
+		}
+		// Layer-1 creation chokepoint (COL-32a11c4bb9): a post-repair review was READY forever
+		// because a depends_on edge pointed at a SUPERSEDED implement instead of its replacement,
+		// and RunnableTasks (dep.status=COMPLETE) never dispatched it. Normalize SUPERSEDED deps to
+		// their current superseded_by chain endpoint here, through the ONE successor-resolution
+		// helper, so every creation caller (RequestTask, RetryFailedTask, ensureReview) is fixed at
+		// once. If the chain walk is truncated, or substituting would close a cycle, the hard-DAG
+		// acyclicity guard is NEVER bypassed: the ORIGINAL dep set is retained and audited so the
+		// starvation observer can name the surviving edge.
+		if next, ne := s.supersededAdjacencyLocked(o.CollectionID); ne == nil {
+			if subbed, changed, truncated := supersededSubstitution(deps, next); changed {
+				if truncated {
+					supersedeSubCycle = true
+				} else if aerr := s.assertDependencyAcyclicLocked(o.CollectionID, buildProspective(subbed)); aerr == nil {
+					deps = subbed
+				} else {
+					supersedeSubCycle = true
+				}
 			}
 		}
+		prospective := buildProspective(deps)
 		if err = s.assertDependencyAcyclicLocked(o.CollectionID, prospective); err != nil {
 			return err
 		}
@@ -1229,6 +1413,14 @@ func (s *Store) CreateTask(o CreateTaskOptions) (Row, bool, error) {
 	}
 	if created {
 		_ = s.Event(o.ProjectID, o.CollectionID, taskID, "", "TASK_CREATED", Row{"profile": o.Profile, "title": o.Title, "reason": o.Reason})
+	}
+	// Supersede-substitution audit (Layer 1): when a SUPERSEDED dep could not be substituted
+	// without truncating the chain walk or closing a cycle, the ORIGINAL set was retained (the
+	// hard-DAG guard is never bypassed). This audit names it so the Layer-3 starvation observer
+	// can correlate a later starve with the surviving superseded edge at the creation seam
+	// (COL-32a11c4bb9).
+	if supersedeSubCycle {
+		_ = s.Event(o.ProjectID, o.CollectionID, taskID, "", "DEPENDENCY_CYCLE_REJECTED", Row{"collection_id": o.CollectionID, "retained_dependencies": deps, "context": "creation_supersede_substitution"})
 	}
 	r, err := s.GetTask(taskID)
 	return r, created, err
@@ -1657,17 +1849,58 @@ func (s *Store) AddDependency(tid, depID string) error {
 	if S(t, "collection_id") != S(d, "collection_id") {
 		return errors.New("dependencies must belong to the same collection in the current release")
 	}
-	if err := s.AddEdge(depID, tid, S(t, "collection_id"), "depends_on"); err != nil {
-		return err
+	cid := S(t, "collection_id")
+	// Layer-1 second creation seam (COL-32a11c4bb9, DEC-cd7c6d7379/DEC-ebb6ffe80a):
+	// `task add-dependency` attaches a hard depends_on edge, so it must normalize a SUPERSEDED
+	// incoming dependency exactly like the CreateTask chokepoint does — resolving it to its
+	// current superseded_by chain endpoint through the ONE successor-resolution helper — or a
+	// coordinator could re-introduce the starvation edge after creation. AddEdge's own acyclicity
+	// guard is left fully intact (no new check is introduced here); on a substitution-induced
+	// cycle the ORIGINAL superseded dep is retained and audited, mirroring CreateTask, so the
+	// command never newly hard-errors merely because a dependency was superseded. The layer-2
+	// sweep and layer-3 observer remain the backstop for any retained superseded edge.
+	targets := []string{depID}
+	if next, ne := s.supersededAdjacency(cid); ne == nil {
+		if subbed, changed, truncated := supersededSubstitution([]string{depID}, next); changed && !truncated {
+			targets = subbed
+		}
+	}
+	var cycleErr error
+	addedDepends := false
+	for _, tgt := range targets {
+		if e := s.AddEdge(tgt, tid, cid, "depends_on"); e != nil {
+			var cyc *DependencyCycleError
+			if errors.As(e, &cyc) {
+				cycleErr = e
+				continue
+			}
+			return e
+		}
+		addedDepends = true
+	}
+	if !addedDepends {
+		// Every substituted endpoint would close a cycle: retain the ORIGINAL superseded dep
+		// (pointing at a superseded task has no outgoing depends_on edges, so this is the
+		// pre-substitution behavior) and audit it so the two creation seams cannot diverge.
+		if cycleErr == nil {
+			return nil
+		}
+		if e := s.AddEdge(depID, tid, cid, "depends_on"); e != nil {
+			return cycleErr // genuine cycle even against the original superseded dependency
+		}
+		_ = s.Event(S(t, "project_id"), cid, tid, "", "DEPENDENCY_CYCLE_REJECTED", Row{"from_task_id": depID, "to_task_id": tid, "context": "add_dependency_supersede_substitution"})
 	}
 	// A coordinator adding a review->implement dependency through the graph-mutation path
 	// must land the verifies carry edge too, so the coverage rule never sees a depends_on-only
-	// planned review. Additive/idempotent; verifies bypasses the DAG guard by relation. Only
-	// the review-dependent/implement-prerequisite pair matches, so the scheduler's plan_review
-	// callers (dependent is never a plain review) are untouched.
+	// planned review. Additive/idempotent; verifies bypasses the DAG guard by relation. The edge
+	// is keyed on the SAME effective endpoint(s) as the depends_on edge above, so coverage
+	// reaches the surviving implement rather than a superseded sibling. Only the review-dependent/
+	// implement-prerequisite pair matches, so the scheduler's plan_review callers are untouched.
 	if S(t, "profile") == "review" && S(d, "profile") == "implement" {
-		if err := s.AddEdge(depID, tid, S(t, "collection_id"), "verifies"); err != nil {
-			return err
+		for _, tgt := range targets {
+			if e := s.AddEdge(tgt, tid, cid, "verifies"); e != nil {
+				return e
+			}
 		}
 	}
 	return nil

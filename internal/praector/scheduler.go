@@ -1775,6 +1775,7 @@ func (s *Scheduler) observeStuckFloors(collectionID string) {
 	fp := materialFingerprintFromRows(S(c, "objective"), tasks, sn.edges, false)
 	s.observeStuckFloorHolds(c, tasks, fp)
 	s.observeStuckCollectionBlock(c, tasks, fp)
+	s.observeStuckFloorStarvation(c, tasks, sn.edges, fp)
 }
 
 // observeStuckFloorHolds raises a single deduplicated Coordinator attention for a
@@ -1879,6 +1880,92 @@ func (s *Scheduler) observeStuckCollectionBlock(c Row, tasks Rows, fp string) {
 		reason += " Offending task(s): " + offending + "."
 	}
 	s.raiseStuckFloorAttention(pid, cid, "", fp, "collection_block", caller, reason, Row{"blocked_reason": predicate, "offending": offending, "round": round})
+}
+
+// observeStuckFloorStarvation is the layer-3 observability backstop (COL-32a11c4bb9). A
+// READY/PENDING task on a RUNNING/BLOCKED collection with no active session that is ABSENT from
+// RunnableTasks because one of its depends_on prerequisites is SUPERSEDED raises exactly ONE
+// deduplicated non-blocking Coordinator attention naming the exact starving edge (task -> dep,
+// dep status, and the resolved superseded_by chain endpoint if any). This is the strict-vs-lenient
+// dependency-predicate disagreement made loud: the lenient terminal-satisfied set counts
+// SUPERSEDED as satisfied (so `task show`/`status` report nothing wrong) while RunnableTasks
+// requires dep.status=COMPLETE exactly, so the task is never dispatched. It is the loud counterpart
+// to the layer-1 creation chokepoint and the layer-2 self-heal sweep — any edge neither could
+// normalize becomes visible instead of silently starving forever.
+//
+// Scoping is deliberate so it NEVER fires on an ordinary queued wait: the trigger is a depends_on
+// prerequisite whose status is exactly SUPERSEDED — a PENDING/RUNNING/WAITING sibling (a real,
+// still-moving wait, or a FAILED/CANCELLED dep that recovery will retry/supersede) matches
+// nothing. The rule reuses the existing observeStuckFloors machinery (the same batched snapshot,
+// the planningGateCoherent gate applied by the caller, and the stuckFloorAttentionOutstanding +
+// stuckFloorAttentionRaised fingerprint dedup helpers) — no fourth sweep gate, no config knob, no
+// new counter. It stays silent after a successful self-heal because a healed edge has no
+// SUPERSEDED prerequisite left, so the predicate itself goes false. The >= 2-tick floor is
+// structural, not a counter: observeStuckFloors is cooldown-gated (recoverySweepDue, 30s) while
+// the layer-2 heal runs on EVERY terminal-recompute tick, so a transient starving edge the sweep
+// can heal is already gone before this observer is reached again, and the fingerprint dedup
+// collapses any residual observation into a single attention. A READY/PENDING task has no running
+// attempt, so "no active session" holds by its status.
+func (s *Scheduler) observeStuckFloorStarvation(c Row, tasks, edges Rows, fp string) {
+	if s.Store == nil {
+		return
+	}
+	if st := S(c, "status"); st != "RUNNING" && st != "BLOCKED" {
+		return
+	}
+	if s.stuckFloorAttentionOutstanding(tasks) {
+		return
+	}
+	next := supersededAdjacencyFromRows(edges)
+	if len(next) == 0 {
+		return // no superseded tasks exist: nothing can starve on a superseded edge
+	}
+	pid, cid := S(c, "project_id"), S(c, "id")
+	statusOf := map[string]string{}
+	for _, t := range tasks {
+		statusOf[S(t, "id")] = S(t, "status")
+	}
+	// depends_on prerequisites per dependent (edge from=prerequisite, to=dependent).
+	prereqs := map[string][]string{}
+	for _, e := range edges {
+		if S(e, "relation") == "depends_on" {
+			prereqs[S(e, "to_task_id")] = append(prereqs[S(e, "to_task_id")], S(e, "from_task_id"))
+		}
+	}
+	for _, t := range tasks {
+		st := S(t, "status")
+		if st != TaskReady && st != TaskPending {
+			continue
+		}
+		tid := S(t, "id")
+		if tid == "" || s.stuckFloorAttentionRaised(pid, cid, tid, fp, -1) {
+			continue
+		}
+		pr := append([]string{}, prereqs[tid]...)
+		sort.Strings(pr) // deterministic named edge across ticks
+		hitDep := ""
+		for _, dep := range pr {
+			if statusOf[dep] == TaskSuperseded {
+				hitDep = dep
+				break
+			}
+		}
+		if hitDep == "" {
+			continue
+		}
+		endpoint := "unresolved"
+		if eps, tr := currentSupersededEndpoints([]string{hitDep}, next); !tr && len(eps) > 0 {
+			endpoint = strings.Join(eps, ",")
+		}
+		reason := fmt.Sprintf("Task %s is %s but not dispatchable: its dependency %s is SUPERSEDED (edge %s -> %s, dep status %s, superseded_by chain endpoint %s). A strict-vs-lenient dependency predicate disagreement may be starving this edge.",
+			tid, st, hitDep, hitDep, tid, TaskSuperseded, endpoint)
+		s.raiseStuckFloorAttention(pid, cid, tid, fp, "starved_superseded_dependency", tid, reason, Row{
+			"starving_edge":  hitDep + " -> " + tid,
+			"dep_task_id":    hitDep,
+			"dep_status":     TaskSuperseded,
+			"chain_endpoint": endpoint,
+		})
+	}
 }
 
 // raiseStuckFloorAttention emits the durable STUCK_FLOOR_ATTENTION marker (the dedup

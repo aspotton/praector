@@ -1,6 +1,7 @@
 package praector
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -100,67 +101,233 @@ func implementationsMissingPassingReviewFromRows(tasks, edges Rows) []string {
 
 // repairSupersededReviewLineageFromRows is the decide body of
 // Store.RepairSupersededReviewLineage. It performs the same AddEdge writes and
-// the same REVIEW_LINEAGE_REPAIRED event, and appends each newly created edge to
-// *edges so a caller holding an in-memory snapshot observes the post-repair edge
-// set without re-reading task_edges. When *edges is a throwaway (the cid wrapper)
-// the append is harmless; downstream per-query reads in that path stay fresh.
+// the same REVIEW_LINEAGE_REPAIRED event, and mirrors every edge it creates or
+// deletes in *edges so a caller holding an in-memory snapshot observes the
+// post-repair edge set without re-reading task_edges. When *edges is a throwaway
+// (the cid wrapper) the mutation is harmless; downstream per-query reads in that
+// path stay fresh.
+//
+// It closes two superseded-lineage shapes:
+//
+//  1. The pre-existing prerequisite repair: an edge INTO a superseded
+//     review/plan_review is re-pointed at its replacement so the lineage survives
+//     (its verifies copy stays review-only). A per-edge cycle now SKIPS+audits and
+//     continues instead of aborting the whole sweep, so one bad supersede pair can
+//     never strand the remaining pairs or the new delete below.
+//  2. The COL-32a11c4bb9 starving-edge repair (WIDENED to SUPERSEDED IMPLEMENTS):
+//     a post-repair review left depending on a superseded implement — via an edge
+//     that slipped past SupersedeTask because it was created AFTER supersession —
+//     is permanently undispatchable because RunnableTasks needs every depends_on
+//     dep to be COMPLETE. For a depends_on edge FROM a superseded task to its
+//     dependent, this adds the replacement/chain-endpoint edge first, then DELETES
+//     the starving old edge once every current chain endpoint already carries a
+//     depends_on edge to that dependent (add-then-delete, so a manually-repaired
+//     store and an unrepaired one converge on the identical surviving-edge SET).
+//
+// Every candidate comes from a deterministic (from,to,relation)-sorted snapshot,
+// never Go-map iteration, so the batched snapshot and the per-query wrapper and
+// repeated ticks produce a byte-identical surviving-edge SET and event payload
+// (research C4). The sweep is byte-idempotent: a no-op pass writes and emits
+// nothing. Coverage/verifies semantics are untouched — the widening touches
+// depends_on edges only, verifies copying stays review-only, and
+// ImplementationsMissingPassingReview is zero-diff. The chain walk reuses the ONE
+// successor-resolution helper (currentSupersededEndpoints), and the cycle-on-delete
+// disposition (retain when an endpoint edge is unsatisfied) is decided by the
+// layer-1 creation seams and the starvation observer, never a per-tick event here
+// (the sweep runs on every terminal recompute; a per-tick cycle event would spam).
 func (s *Store) repairSupersededReviewLineageFromRows(cid string, tasks Rows, edges *Rows) (int, error) {
 	by := map[string]Row{}
 	for _, t := range tasks {
 		by[S(t, "id")] = t
 	}
+	edgeKey := func(from, to, rel string) string { return from + "\x00" + to + "\x00" + rel }
 	keys := map[string]bool{}
-	sup := Rows{}
 	for _, e := range *edges {
-		k := S(e, "from_task_id") + "\x00" + S(e, "to_task_id") + "\x00" + S(e, "relation")
-		keys[k] = true
-		if S(e, "relation") == "superseded_by" {
-			sup = append(sup, e)
-		}
+		keys[edgeKey(S(e, "from_task_id"), S(e, "to_task_id"), S(e, "relation"))] = true
 	}
-	repaired := 0
-	changed := true
-	for changed {
-		changed = false
-		incoming := []Row{}
-		for k := range keys {
-			p := strings.Split(k, "\x00")
-			incoming = append(incoming, Row{"from": p[0], "to": p[1], "rel": p[2]})
-		}
-		for _, e := range sup {
-			old := by[S(e, "from_task_id")]
-			rep := by[S(e, "to_task_id")]
-			if old == nil || rep == nil || S(old, "profile") != S(rep, "profile") || (S(old, "profile") != "review" && S(old, "profile") != "plan_review") {
+	// next is the superseded_by successor adjacency for the single successor-resolution helper.
+	next := supersededAdjacencyFromRows(*edges)
+	addEdge := func(from, to, rel string) {
+		keys[edgeKey(from, to, rel)] = true
+		*edges = append(*edges, Row{"from_task_id": from, "to_task_id": to, "relation": rel})
+	}
+	dropEdge := func(from, to, rel string) {
+		delete(keys, edgeKey(from, to, rel))
+		kept := (*edges)[:0]
+		for _, e := range *edges {
+			if S(e, "from_task_id") == from && S(e, "to_task_id") == to && S(e, "relation") == rel {
 				continue
 			}
-			for _, x := range incoming {
-				if S(x, "to") != S(old, "id") {
+			kept = append(kept, e)
+		}
+		*edges = kept
+	}
+	// directedEdges is a deterministically sorted snapshot of the CURRENT edge set, so both add
+	// passes and the delete phase iterate a total order (research C4), never a Go map.
+	directedEdges := func() [][3]string {
+		out := make([][3]string, 0, len(*edges))
+		for _, e := range *edges {
+			out = append(out, [3]string{S(e, "from_task_id"), S(e, "to_task_id"), S(e, "relation")})
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i][0] != out[j][0] {
+				return out[i][0] < out[j][0]
+			}
+			if out[i][1] != out[j][1] {
+				return out[i][1] < out[j][1]
+			}
+			return out[i][2] < out[j][2]
+		})
+		return out
+	}
+	isGate := func(id string) bool {
+		p := S(by[id], "profile")
+		return p == "review" || p == "plan_review"
+	}
+	isImpl := func(id string) bool { return S(by[id], "profile") == "implement" }
+	// A superseded task is healable for the dependent-direction when it is superseded and is a
+	// review/plan_review (kept general, already rewired by SupersedeTask so a no-op normally) or
+	// a SUPERSEDED implement — the widened COL-32a11c4bb9 gate.
+	healableDependent := func(id string) bool {
+		if len(next[id]) == 0 {
+			return false
+		}
+		return isGate(id) || isImpl(id)
+	}
+
+	added, cycleSkipped := 0, 0
+	var firstErr error
+	fatal := false
+	cycleTried := map[string]bool{}
+	// Phase 1 (add). A `changed` fixpoint propagates a superseded_by chain (old -> rep -> rep2)
+	// in deterministic order, exactly as the add-only path always did.
+	for changed := true; changed && !fatal; {
+		changed = false
+		cur := directedEdges()
+		for _, x := range cur {
+			// (1) prerequisite-direction (INTO old): re-point edges whose TARGET is a superseded
+			// review/plan_review at its replacement, copying depends_on and, for review, verifies.
+			if isGate(x[1]) && len(next[x[1]]) > 0 {
+				rel := x[2]
+				if rel != "depends_on" && !(rel == "verifies" && S(by[x[1]], "profile") == "review") {
 					continue
 				}
-				rel := S(x, "rel")
-				if rel != "depends_on" && !(rel == "verifies" && S(old, "profile") == "review") {
-					continue
+				for _, rep := range next[x[1]] {
+					if S(by[x[1]], "profile") != S(by[rep], "profile") {
+						continue
+					}
+					k := edgeKey(x[0], rep, rel)
+					if keys[k] || cycleTried[k] {
+						continue
+					}
+					if er := s.AddEdge(x[0], rep, cid, rel); er != nil {
+						var cyc *DependencyCycleError
+						if errors.As(er, &cyc) {
+							cycleTried[k] = true
+							cycleSkipped++
+							continue
+						}
+						if firstErr == nil {
+							firstErr = er
+						}
+						fatal = true
+						break
+					}
+					addEdge(x[0], rep, rel)
+					added++
+					changed = true
 				}
-				k := S(x, "from") + "\x00" + S(rep, "id") + "\x00" + rel
-				if keys[k] {
-					continue
+				if fatal {
+					break
 				}
-				if er := s.AddEdge(S(x, "from"), S(rep, "id"), cid, rel); er != nil {
-					return repaired, er
+			}
+			// (2) dependent-direction (FROM old): ensure the replacement edge exists for a
+			// depends_on edge FROM a superseded (widened to implement) task, so the DELETE phase
+			// below can drop the starving old edge. Additive/idempotent; the chain fixpoint
+			// propagates this to the far endpoint on a later pass.
+			if x[2] == "depends_on" && healableDependent(x[0]) {
+				for _, rep := range next[x[0]] {
+					if S(by[x[0]], "profile") != S(by[rep], "profile") {
+						continue
+					}
+					k := edgeKey(rep, x[1], "depends_on")
+					if keys[k] || cycleTried[k] {
+						continue
+					}
+					if er := s.AddEdge(rep, x[1], cid, "depends_on"); er != nil {
+						var cyc *DependencyCycleError
+						if errors.As(er, &cyc) {
+							cycleTried[k] = true
+							cycleSkipped++
+							continue
+						}
+						if firstErr == nil {
+							firstErr = er
+						}
+						fatal = true
+						break
+					}
+					addEdge(rep, x[1], "depends_on")
+					added++
+					changed = true
 				}
-				keys[k] = true
-				*edges = append(*edges, Row{"from_task_id": S(x, "from"), "to_task_id": S(rep, "id"), "relation": rel})
-				repaired++
-				changed = true
+				if fatal {
+					break
+				}
 			}
 		}
 	}
-	if repaired > 0 {
-		c, _ := s.GetCollection(cid)
-		_ = s.Event(S(c, "project_id"), cid, "", "", "REVIEW_LINEAGE_REPAIRED", Row{"edges_added": repaired})
+
+	// Phase 2 (delete): for each depends_on edge (old -> X) FROM a superseded task, delete the
+	// old edge ONLY once every current chain endpoint already has a depends_on edge to X (presence
+	// gated, never replacement status). A truncated chain or an unsatisfied multi-successor
+	// endpoint is left intact (never a partial delete that drops ordering) so the starvation
+	// observer names it. Deterministic candidate order keeps the surviving SET + event byte-stable.
+	deleted := 0
+	delCands := [][2]string{}
+	for _, x := range directedEdges() {
+		if x[2] == "depends_on" && healableDependent(x[0]) && by[x[0]] != nil {
+			delCands = append(delCands, [2]string{x[0], x[1]})
+		}
 	}
-	return repaired, nil
+	sort.Slice(delCands, func(i, j int) bool {
+		if delCands[i][0] != delCands[j][0] {
+			return delCands[i][0] < delCands[j][0]
+		}
+		return delCands[i][1] < delCands[j][1]
+	})
+	for _, dc := range delCands {
+		eps, truncated := currentSupersededEndpoints([]string{dc[0]}, next)
+		if truncated || len(eps) == 0 {
+			continue
+		}
+		satisfied := true
+		for _, z := range eps {
+			if !keys[edgeKey(z, dc[1], "depends_on")] {
+				satisfied = false
+				break
+			}
+		}
+		if !satisfied {
+			continue
+		}
+		if er := s.Mutate("DELETE FROM task_edges WHERE from_task_id="+SQLLiteral(dc[0])+" AND to_task_id="+SQLLiteral(dc[1])+" AND relation='depends_on'", "task "+dc[0]+": drop superseded dependency edge onto "+dc[1]); er != nil {
+			if firstErr == nil {
+				firstErr = er
+			}
+			continue
+		}
+		dropEdge(dc[0], dc[1], "depends_on")
+		deleted++
+	}
+
+	if added+deleted > 0 {
+		c, _ := s.GetCollection(cid)
+		_ = s.Event(S(c, "project_id"), cid, "", "", "REVIEW_LINEAGE_REPAIRED", Row{"edges_added": added, "edges_deleted": deleted, "edges_cycle_skipped": cycleSkipped})
+	}
+	return added + deleted, firstErr
 }
+
 
 // reconcileRevisionsFromRows is the decide body of
 // Store.ReconcileCollectionRevisions over already-loaded OPEN revisions and task
