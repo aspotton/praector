@@ -185,6 +185,14 @@ func TestTokenGateOrdering(t *testing.T) {
 	if s, _, _ := rpcPost(t, ts, "tools/list", "Bearer "+secretToken, ProtocolVersion, "evil.example:8765", ""); s != http.StatusForbidden {
 		t.Fatalf("foreign Host must 403 before the token gate, status=%d", s)
 	}
+	// Discriminating cell for origin-before-token: a foreign Host that ALSO trips the
+	// token gate (no Authorization) and the version gate (bad header) must yield 403,
+	// NOT the 401 a bearer-above-authority reorder would emit. This is the single edge
+	// that anti-reorder locks the fixed order (origin 403 -> token 401 -> version 400);
+	// the valid-token case above passes under both orders, so only this one pins it.
+	if s, _, _ := rpcPost(t, ts, "tools/list", "", "2024-11-05", "evil.example:8765", ""); s != http.StatusForbidden {
+		t.Fatalf("foreign-origin+no-token+bad-version must 403 (origin first, not 401), status=%d", s)
+	}
 	// Valid-origin (loopback) + no token + bad version -> 401 (token precedes version).
 	if s, _, _ := rpcPost(t, ts, "tools/list", "", "2024-11-05", "", ""); s != http.StatusUnauthorized {
 		t.Fatalf("valid-origin+no-token+bad-version must be 401, status=%d", s)
@@ -202,7 +210,10 @@ func TestTokenGateOrdering(t *testing.T) {
 // TestTokenGateGETEqualsPOST proves the single pre-dispatch gate makes the SSE GET
 // and the POST path agree on every shared refusal: a foreign Host is 403, a missing
 // token is 401, and a good token + bad version is 400 — on BOTH methods, so the
-// token enforcement cannot diverge between GET and POST.
+// token enforcement cannot diverge between GET and POST. The final row is the
+// discriminating origin-before-token cell for both methods at once: a foreign Host
+// that also trips the token gate (no Authorization) and the version gate (bad header)
+// is 403 on both, not the 401 a bearer-above-authority reorder would emit.
 func TestTokenGateGETEqualsPOST(t *testing.T) {
 	srv, _ := tokenServer(secretToken)
 	ts := httptest.NewServer(srv.Handler())
@@ -217,6 +228,7 @@ func TestTokenGateGETEqualsPOST(t *testing.T) {
 		wantGet  int
 	}{
 		{"foreign origin", "evil.example:8765", "Bearer " + secretToken, ProtocolVersion, http.StatusForbidden, http.StatusForbidden},
+		{"foreign origin + no token + bad version", "evil.example:8765", "", "2024-11-05", http.StatusForbidden, http.StatusForbidden},
 		{"no token", "", "", ProtocolVersion, http.StatusUnauthorized, http.StatusUnauthorized},
 		{"bad version", "", "Bearer " + secretToken, "2024-11-05", http.StatusBadRequest, http.StatusBadRequest},
 	}
