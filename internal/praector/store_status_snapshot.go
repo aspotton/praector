@@ -328,7 +328,6 @@ func (s *Store) repairSupersededReviewLineageFromRows(cid string, tasks Rows, ed
 	return added + deleted, firstErr
 }
 
-
 // reconcileRevisionsFromRows is the decide body of
 // Store.ReconcileCollectionRevisions over already-loaded OPEN revisions and task
 // /edge rows. The SATISFIED UPDATE and COLLECTION_REVISION_SATISFIED event are
