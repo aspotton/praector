@@ -373,7 +373,7 @@ func humanizeRemaining(text string, result Row) string {
 	}
 	return text
 }
-func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string) string {
+func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string, extras ...string) string {
 	impl, reviews := Rows{}, Rows{}
 	for _, t := range tasks {
 		if S(t, "profile") == "implement" && S(t, "status") == TaskComplete {
@@ -476,5 +476,94 @@ func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string) strin
 		reviewState = "PASS"
 	}
 	lines = append(lines, "", "## Praector", "", fmt.Sprintf("- Collection: `%s`", S(collection, "id")), fmt.Sprintf("- Source: `%s` @ `%s`", S(collection, "integration_branch"), short), "- Collection status: `COMPLETE`", fmt.Sprintf("- Independent implementation review: `%s`", reviewState))
+	// Base freshness is rendered once by the shared workspace helper and appended
+	// verbatim (empty for a repository with no configured remote, so the block stays
+	// byte-identical). The originating-issue line is derived deterministically from the
+	// Collection objective — the first GitHub issue URL — with no new durable state.
+	for _, x := range extras {
+		if t := strings.TrimRight(x, "\n"); t != "" {
+			lines = append(lines, "", t)
+		}
+	}
+	// The originating-issue line is derived deterministically from the Collection objective
+	// with no new durable state. It closes ONLY when exactly one DISTINCT GitHub issue is
+	// referenced: an objective mentioning several issues must not auto-close an unrelated one
+	// on merge, which Praector cannot undo. With more than one distinct issue the body
+	// references them all and states plainly that nothing is auto-closed, so an operator can
+	// close deliberately. This is the ONE closing-keyword emitter repo-wide; the deliver path
+	// reuses the stored body verbatim and adds no keyword.
+	for _, line := range issueLines(S(collection, "objective")) {
+		lines = append(lines, "", line)
+	}
 	return strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+}
+
+// issueLines renders the objective-derived issue block. It returns zero or more lines (the
+// caller joins them with blank separators). A single distinct GitHub issue yields a reference
+// plus a documented `Closes:` keyword; several yield references only plus an explicit
+// no-auto-close note; none yield nothing.
+func issueLines(objective string) []string {
+	refs := githubIssueRefs(objective)
+	switch len(refs) {
+	case 0:
+		return nil
+	case 1:
+		return []string{fmt.Sprintf("- Issue: %s\n- Closes: %s", refs[0], refs[0])}
+	default:
+		out := []string{"- Related issues (multiple distinct issues referenced; none are auto-closed — close deliberately after merge):"}
+		for _, u := range refs {
+			out = append(out, fmt.Sprintf("    - %s", u))
+		}
+		return out
+	}
+}
+
+// githubIssueURLRe matches candidate GitHub issue URLs (…/issues/<n>) in free text. The host
+// is deliberately NOT pinned here; githubIssueRefs applies the github.com host filter after
+// trimming, so a GitLab/Bitbucket/GHE "/issues/N" URL can never gain a closing keyword.
+var githubIssueURLRe = regexp.MustCompile(`https?://[^\s)"'<>]+/issues/\d+`)
+
+// trailingIssuePunct are sentence-terminating characters that may be glued to a matched URL
+// and must be stripped so the emitted link is not broken.
+const trailingIssuePunct = ".,;:!?)]}'\"`"
+
+// githubIssueRefs returns the DISTINCT github.com issue URLs appearing in text, in order of
+// first appearance, each stripped of trailing sentence punctuation. Identity is
+// host + owner/repo + number (the host-filtered URL path), so an objective that repeats the
+// same URL still counts as one. Non-github.com hosts are dropped entirely.
+func githubIssueRefs(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range githubIssueURLRe.FindAllString(text, -1) {
+		u := strings.TrimRight(m, trailingIssuePunct)
+		id, ok := githubIssueIdentity(u)
+		if !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, u)
+	}
+	return out
+}
+
+// githubIssueIdentity reports whether url points at github.com (exact host; subdomains and
+// GHE instances are excluded) and returns its host+path identity used to deduplicate distinct
+// issue references.
+func githubIssueIdentity(url string) (string, bool) {
+	rest := url
+	for _, p := range []string{"https://", "http://"} {
+		if strings.HasPrefix(rest, p) {
+			rest = rest[len(p):]
+			break
+		}
+	}
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return "", false
+	}
+	host := rest[:slash]
+	if !strings.EqualFold(host, "github.com") {
+		return "", false
+	}
+	return host + rest[slash:], true
 }

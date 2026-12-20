@@ -168,6 +168,12 @@ advise = "local/qwen-reasoning"
 
 Project commands sync marker configuration into durable Project state.
 
+A `[capabilities]` block may also set `current_external_research`, `browser`, and
+`base_fetch` (all optional; defaults are shown in the capabilities section below). `base_fetch`
+(default `true`) gates the once-per-Collection origin base refresh described in
+**Base freshness (origin fetch at Collection start)** below, with a `PRAECTOR_BASE_FETCH`
+environment override that wins over the file.
+
 ## Preflight
 
 Before creating a Collection, `praector run` verifies:
@@ -749,6 +755,71 @@ PR copy is deterministic and review-oriented: completed implement workers should
 Rerunning is idempotent. If a PR already exists for the Collection branch, Praector records/reuses it rather than creating another. Existing open PR bodies are preserved by default so human edits are not silently overwritten; use `--refresh-copy` when Praector should replace the body with regenerated deterministic copy. After `praector collection revise` completes fresh reviewed work, rerun `collection pr` to push the updated integration branch into that same open PR.
 
 The PR command does not perform direct acceptance. If GitHub eventually merges the PR, `praector collection accept COL-...` can record the already-contained acceptance afterward.
+
+## Base freshness (origin fetch at Collection start)
+
+When a Collection's integration branch is **first created**, Praector runs one bounded,
+non-interactive `git fetch <remote> <base>` through the Git workspace layer and, on a
+successful fetch, seeds the integration branch from the freshly-updated
+`refs/remotes/<remote>/<base>` instead of the local base branch. This is the single fetch
+site: it never runs again for that Collection, so an in-flight Collection's base and each
+task's durable `base_commit` can never move mid-Collection. The fetch resolves the remote
+through the one shared precedence ladder that PR delivery also uses (`branch.<base>.remote`
+config, then `origin`, then a single configured remote); on the base-fetch side an
+unresolvable remote fails soft to "no remote configured" (no fetch, no event). A project with
+**no configured remote** is unaffected: no fetch runs, no event is recorded, and every emitted
+surface stays byte-identical to before.
+
+The result is made visible with identical wording in the four places a merge/delivery decision
+is already read — the `collection pr` / `--dry-run` output, the persisted `pr_plans` row, the
+PR body footer, and the acceptance output (`praector collection accept` and the MCP
+`collection accept` tool, which is the last thing an operator reads before clicking merge) — as
+a single `Base freshness:` line carrying the outcome, a fetched-at timestamp/ref age, and both
+drift counts (upstream-ahead `git rev-list --count
+<base>..refs/remotes/<remote>/<base>` and the issue-literal local-ahead
+`git log --oneline refs/remotes/<remote>/<base>..<base>`), followed by a short capped
+`git log --oneline` listing. It is computed exactly once per operation and rendered verbatim by
+one shared helper — no surface reformats it or issues network to render it, and on the
+acceptance side it is purely reporting: it never changes the ff-only/no-ff computation and never
+blocks an acceptance. The four persisted outcomes render distinctly:
+
+- `fresh` — the local base is level with its remote-tracking ref (both drift counts 0).
+- `stale` — the local base diverges from `refs/remotes/<remote>/<base>` in either direction;
+  a remote-tracking ref that exists but carries no `fetch:` reflog entry renders inside
+  `stale` with an explicit `never-fetched` qualifier (there is no fifth outcome).
+- `fetch_failed` — either the origin fetch was attempted and did not complete (unreachable URL,
+  missing ref, auth failure, or the bounded timeout), or no fetch was ever attempted against a
+  configured remote (no `BASE_FETCH*` event and no fetched ref — e.g. the knob resolved off, or
+  a remote that has never been fetched). In the attempted-and-failed case Praector prints a
+  loud `WARNING:` to stderr and records a durable `BASE_FETCH_FAILED` audit event with a
+  redacted, capped error tail; in the never-attempted case it records nothing. In both the
+  persisted outcome label stays `fetch_failed` (the four-label contract holds) while the
+  rendered text is truthful: it says "fetch did not complete" only when a fetch actually ran and
+  failed, and "fetch not attempted (no fetch was issued)" when none was, so it never claims a
+  completed or failed fetch that did not happen. Praector then continues exactly as before
+  against the last known base ref; neither case ever fails or blocks a Collection. A successful
+  fetch records a `BASE_FETCHED` event.
+- `no_remote` — no remote is configured. This is a no-op: no freshness line is emitted at
+  all, so the text is byte-identical to today.
+
+The rendered text for the two warn-adjacent cases looks like:
+
+```text
+Base freshness: stale - origin/main last fetched 2026-12-20T15:13:30Z (3h ago), upstream +2, local -0:
+  a1b2c3d Merge unrelated upstream change
+  ...
+Base freshness: fetch_failed - origin/main fetch did not complete: fatal: unable to access '...': Could not resolve host; continuing with the last known base ref
+```
+
+A credential-bearing remote URL is always redacted before it reaches any durable or public
+surface (the plan row, the PR body, or the event payload).
+
+The behavior is gated by exactly one project knob, `[capabilities] base_fetch` (default
+`true`, stored in the durable Project config), with a single environment override
+`PRAECTOR_BASE_FETCH` that wins over the file in the same truthy/falsey posture as the other
+`PRAECTOR_` overrides (truthy forces on, falsey forces off, an empty or unrecognized value
+leaves the file setting untouched). To pin fetching off, set `base_fetch = false` in the
+project marker or export `PRAECTOR_BASE_FETCH=0`.
 
 ## Accept a completed Collection
 

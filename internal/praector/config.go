@@ -53,11 +53,17 @@ func DefaultLimits() Limits { return Limits{8, 100, 10, 4, 3, 3600} }
 type ProjectCapabilities struct {
 	CurrentExternalResearch bool `json:"current_external_research"`
 	Browser                 bool `json:"browser"`
-	explicit                bool
+	// BaseFetch gates the single bounded origin fetch of the base ref that runs
+	// when a Collection's integration branch is first created. It defaults ON
+	// (a project with a configured remote integrates against a current base) and
+	// is the one knob for the whole feature: a PRAECTOR_BASE_FETCH environment
+	// override wins over the file in the PRAECTOR_MCP_ALLOW_EXTERNAL posture.
+	BaseFetch bool `json:"base_fetch"`
+	explicit  bool
 }
 
 func DefaultProjectCapabilities() ProjectCapabilities {
-	return ProjectCapabilities{CurrentExternalResearch: true, Browser: false, explicit: true}
+	return ProjectCapabilities{CurrentExternalResearch: true, Browser: false, BaseFetch: true, explicit: true}
 }
 
 type ProjectConfig struct {
@@ -91,6 +97,25 @@ func (p ProjectConfig) BrowserCDPURL() string {
 		return u
 	}
 	return DefaultCDPURL
+}
+
+// BaseFetchEnabled reports whether the origin base-ref fetch is enabled for this
+// project after applying the single PRAECTOR_BASE_FETCH environment override. The
+// file-derived capability defaults ON, and the env override wins over the file
+// using the exact PRAECTOR_MCP_ALLOW_EXTERNAL posture: a truthy value forces it
+// on, a falsey value forces it off, and an empty/whitespace/unrecognized value
+// leaves the file setting untouched. This is the ONLY predicate for the knob.
+func (p ProjectConfig) BaseFetchEnabled() bool {
+	enabled := p.Capabilities.BaseFetch
+	if v := strings.TrimSpace(os.Getenv("PRAECTOR_BASE_FETCH")); v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "on", "yes":
+			enabled = true
+		case "0", "false", "off", "no":
+			enabled = false
+		}
+	}
+	return enabled
 }
 
 type GlobalConfig struct{ Home string }
@@ -371,6 +396,11 @@ func ReadProjectMarker(path string) (ProjectConfig, error) {
 			caps.Browser = b
 		}
 	}
+	if v, ok := cr["base_fetch"]; ok {
+		if b, e := strconv.ParseBool(strings.TrimSpace(v)); e == nil {
+			caps.BaseFetch = b
+		}
+	}
 	cdpURL := DefaultCDPURL
 	if v := strings.TrimSpace(br["cdp_url"]); v != "" {
 		cdpURL = v
@@ -417,7 +447,7 @@ func WriteProjectMarker(c ProjectConfig) (string, error) {
 	if !caps.explicit {
 		caps = DefaultProjectCapabilities()
 	}
-	fmt.Fprintf(&b, "\n[capabilities]\ncurrent_external_research = %t\nbrowser = %t\n", caps.CurrentExternalResearch, caps.Browser)
+	fmt.Fprintf(&b, "\n[capabilities]\ncurrent_external_research = %t\nbrowser = %t\nbase_fetch = %t\n", caps.CurrentExternalResearch, caps.Browser, caps.BaseFetch)
 	fmt.Fprintf(&b, "\n[browser]\ncdp_url = %s\n", tomlString(c.BrowserCDPURL()))
 	l := c.Limits
 	fmt.Fprintf(&b, "\n[limits]\nmax_task_depth = %d\nmax_tasks_per_collection = %d\nmax_children_per_task = %d\nmax_parallel_tasks = %d\nmax_attempts_per_task = %d\ntask_timeout_seconds = %d\n", l.MaxTaskDepth, l.MaxTasksPerCollection, l.MaxChildrenPerTask, l.MaxParallelTasks, l.MaxAttemptsPerTask, l.TaskTimeoutSeconds)
@@ -429,7 +459,7 @@ func ProjectConfigJSON(c ProjectConfig) Row {
 	if !caps.explicit {
 		caps = DefaultProjectCapabilities()
 	}
-	return Row{"harness": c.Harness, "opencode_command": c.OpenCodeCommand, "models": c.Models, "capabilities": Row{"current_external_research": caps.CurrentExternalResearch, "browser": caps.Browser}, "browser": Row{"cdp_url": c.BrowserCDPURL()}, "limits": Row{"max_task_depth": c.Limits.MaxTaskDepth, "max_tasks_per_collection": c.Limits.MaxTasksPerCollection, "max_children_per_task": c.Limits.MaxChildrenPerTask, "max_parallel_tasks": c.Limits.MaxParallelTasks, "max_attempts_per_task": c.Limits.MaxAttemptsPerTask, "task_timeout_seconds": c.Limits.TaskTimeoutSeconds}}
+	return Row{"harness": c.Harness, "opencode_command": c.OpenCodeCommand, "models": c.Models, "capabilities": Row{"current_external_research": caps.CurrentExternalResearch, "browser": caps.Browser, "base_fetch": caps.BaseFetch}, "browser": Row{"cdp_url": c.BrowserCDPURL()}, "limits": Row{"max_task_depth": c.Limits.MaxTaskDepth, "max_tasks_per_collection": c.Limits.MaxTasksPerCollection, "max_children_per_task": c.Limits.MaxChildrenPerTask, "max_parallel_tasks": c.Limits.MaxParallelTasks, "max_attempts_per_task": c.Limits.MaxAttemptsPerTask, "task_timeout_seconds": c.Limits.TaskTimeoutSeconds}}
 }
 
 func ProjectConfigFromRow(r Row) ProjectConfig {
@@ -481,6 +511,12 @@ func ProjectConfigFromRow(r Row) ProjectConfig {
 	}
 	if cm != nil && cm["browser"] != nil {
 		caps.Browser = B(cm, "browser")
+	}
+	// Only override the default-on posture when the persisted config explicitly
+	// records a base_fetch key; an absent key (any project registered before this
+	// knob existed) must keep the enabled default, never a false zero value.
+	if cm != nil && cm["base_fetch"] != nil {
+		caps.BaseFetch = B(cm, "base_fetch")
 	}
 	cdpURL := DefaultCDPURL
 	if bm := M(raw, "browser"); bm != nil {

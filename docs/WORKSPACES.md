@@ -30,7 +30,7 @@ Each Collection owns an integration branch:
 praector/collections/<collection-id-lowercase>
 ```
 
-It is created from the Project's configured base branch when the Collection workspace is first prepared.
+It is created from the Project's configured base branch when the Collection workspace is first prepared. When the project has a reachable remote (and the `base_fetch` capability is enabled — default on, overridable via `PRAECTOR_BASE_FETCH`), this single preparation first runs one bounded, non-interactive `git fetch <remote> <base>` through the workspace layer and then seeds the integration branch from the freshly updated `refs/remotes/<remote>/<base>` instead of the possibly-stale local base branch. This fetch is the only one that ever runs for the Collection: it fires only in the integration-branch-creation path, so once the branch exists an in-flight Collection's base and each Task's durable `base_commit` can never move. A fetch failure warns and continues from the last-known base ref; it never fails or blocks the Collection, and a project with no configured remote is byte-identical to the pre-fetch behavior. See **Base freshness (origin fetch at Collection start)** in `docs/OPERATIONS.md`.
 
 Physical integration worktree:
 
@@ -204,6 +204,8 @@ praector collection pr COL-...
 ```
 
 The plan step requires the same acceptance-grade `COMPLETE` state as `collection accept` and persists a `pr_plans` row; the separate [`collection pr deliver`](CLI.md#pull-request-delivery) step pushes the Collection integration branch and creates or reuses a GitHub PR whose head is that branch (FindForHead-first, so retries update the existing open PR). Individual `praector/tasks/...` branches are implementation details and are not the PR boundary.
+
+The deterministic PR body derives its originating-issue reference from the Collection objective. It emits a single `Closes` closing keyword only when exactly one **distinct** `github.com` issue is referenced (a repeated identical URL still counts as one); when several distinct issues appear it lists them all with **no** closing keyword and an explicit "none are auto-closed" note, so merging the PR can never silently close an unrelated issue. Non-`github.com` `/issues/N` URLs are neither referenced nor closed, and trailing sentence punctuation is stripped from any matched link. The base-freshness line rendered into the body is the same one shown on the `collection pr`/`--dry-run` output, the persisted `pr_plans` row, and the `collection accept` output (see **Base freshness** in `docs/OPERATIONS.md`).
 
 PR delivery does not merge or accept the Collection. It records delivery metadata in Dolt while the Collection remains `COMPLETE`. If human review requests a change, use:
 
