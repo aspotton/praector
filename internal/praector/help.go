@@ -66,7 +66,14 @@ Show collection changes relative to a target branch.
 `,
 	"collection pr": `Usage: praector collection pr COL-ID [--draft] [--title TITLE] [--base BRANCH] [--remote REMOTE] [--dry-run] [--refresh-copy] [--open]
 
-Push a reviewed collection branch and create/reuse a GitHub pull request.
+Plan a pull request for a reviewed collection: validate acceptance, build the PR
+copy, and persist a durable plan. Deliver it with ` + "`collection pr deliver`" + `.
+`,
+	"collection pr deliver": `Usage: praector collection pr deliver PLAN_ID [--reason TEXT] [--open]
+
+Execute a saved PR plan: re-validate (collection COMPLETE + independent review PASS
+on the plan's head SHA), consume the plan exactly once, push the plan-pinned branch,
+and create/reuse the GitHub PR. It never merges and never deletes a remote branch.
 `,
 	"collection accept": `Usage: praector collection accept COL-ID [--target BRANCH] [--no-ff] [--dry-run] [--cleanup] [--delete-branches]
 

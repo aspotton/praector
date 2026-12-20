@@ -815,6 +815,22 @@ func (w *GitWorkspace) IsAncestor(repo, ancestor, descendant string) (bool, erro
 	return p.Code == 0, nil
 }
 
+// RefCommit resolves a branch/rev to its current commit SHA in the project's
+// repository (empty string when the ref is unresolvable). It is the single place
+// the PR plan/deliver head-SHA predicate reads a branch's live commit, so the plan
+// and delivery paths cannot compute "same head" differently (DEC-48609e734f).
+func (w *GitWorkspace) RefCommit(project Row, ref string) (string, error) {
+	if ref == "" {
+		return "", nil
+	}
+	repo := w.RepoRoot(project)
+	p, err := w.git(repo, true, "rev-parse", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(p.Stdout), nil
+}
+
 // Re-integration conflict-probe verdicts (fix 4). They classify the outcome of a
 // working-tree-free `git merge-tree --write-tree` probe, whose process EXIT CODE is
 // the sole conflict predicate (official git spec: 0 clean, 1 conflict, anything
@@ -1055,38 +1071,70 @@ func (w *GitWorkspace) CleanupCollection(project, collection Row, deleteBranches
 		if err != nil {
 			return nil, err
 		}
-		if acceptance == nil {
-			return nil, fmt.Errorf("Refusing branch cleanup before the collection has been accepted")
+		// Mergedness reference for the non-forcing `git branch -d` safety: the
+		// acceptance target when present; otherwise the project base branch. A
+		// COMPLETE collection's work is integrated into the integration branch (which
+		// is meant to land on base), so base is the safe "is this branch already
+		// merged somewhere durable?" floor for the freely-cleanable task branches.
+		target := ""
+		if acceptance != nil {
+			target = S(acceptance, "target_branch")
 		}
-		target := S(acceptance, "target_branch")
-		branches := []string{}
-		for _, task := range tasks {
-			if b := S(task, "branch_name"); b != "" {
-				branches = append(branches, b)
-			}
+		if target == "" {
+			target = S(project, "base_branch")
 		}
-		branches = append(branches, S(collection, "integration_branch"))
-		for _, branch := range branches {
+		tpSHA := ""
+		if tp, te := w.git(repo, true, "rev-parse", target+"^{commit}"); te == nil {
+			tpSHA = strings.TrimSpace(tp.Stdout)
+		}
+		// deleteIfMerged removes a branch with the non-forcing `git branch -d` ONLY
+		// when it resolves and is an ancestor of the target — the same mergedness
+		// safety the accepted path always used. A refused delete (unmerged branch) or
+		// an unresolvable reference leaves the branch untouched; nothing here ever
+		// force-deletes or removes a remote branch.
+		deleteIfMerged := func(branch string) {
 			if branch == "" || branch == target {
-				continue
+				return
 			}
-			be, err := w.BranchExists(repo, branch)
-			if err != nil || !be {
-				continue
+			if be, err := w.BranchExists(repo, branch); err != nil || !be {
+				return
 			}
-			bp, e1 := w.git(repo, true, "rev-parse", branch)
-			tp, e2 := w.git(repo, true, "rev-parse", target)
-			if e1 != nil || e2 != nil {
-				continue
+			bp, e1 := w.git(repo, true, "rev-parse", branch+"^{commit}")
+			if e1 != nil {
+				return
 			}
-			ok, e := w.IsAncestor(repo, strings.TrimSpace(bp.Stdout), strings.TrimSpace(tp.Stdout))
-			if e != nil || !ok {
-				continue
+			bs := strings.TrimSpace(bp.Stdout)
+			if bs == "" || tpSHA == "" {
+				return
 			}
-			p, _ := w.git(repo, false, "branch", "-d", branch)
-			if p.Code == 0 {
+			if ok, e := w.IsAncestor(repo, bs, tpSHA); e != nil || !ok {
+				return
+			}
+			if p, _ := w.git(repo, false, "branch", "-d", branch); p.Code == 0 {
 				removedBranches = append(removedBranches, branch)
 			}
+		}
+		// Task branches are freely cleanable: their work is integrated once the
+		// collection is COMPLETE, so a merged task branch is deletable regardless of
+		// acceptance (part C: task-branch cleanup is NOT acceptance-gated).
+		for _, task := range tasks {
+			deleteIfMerged(S(task, "branch_name"))
+		}
+		// The collection integration branch is the ONLY acceptance-gated branch. It is
+		// deleted when the collection has been accepted OR carries an explicit discard
+		// record (the non-status arm per DEC-de2c6ba1ce), and NEVER otherwise — this
+		// holds under --force too, which the service layer resolves to a worktree-only
+		// bypass that still reaches this branch guard without an acceptance.
+		collectionAllowed := acceptance != nil
+		if !collectionAllowed {
+			discarded, derr := w.Store.CollectionExplicitlyDiscarded(S(collection, "id"))
+			if derr != nil {
+				return nil, derr
+			}
+			collectionAllowed = discarded
+		}
+		if collectionAllowed {
+			deleteIfMerged(S(collection, "integration_branch"))
 		}
 	}
 	return Row{"worktrees": removedWT, "branches": removedBranches}, nil
