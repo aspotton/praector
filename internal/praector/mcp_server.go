@@ -766,13 +766,18 @@ func firstLine(s string) string {
 // privileged controls whether the collection-finalizing write tools are exposed.
 // allowExternal is the third, default-OFF opt-in that lets the listener serve a
 // non-loopback bind under the reduced DNS-rebinding/CSRF-shaped Origin check (it
-// never relaxes authentication or the protocol-version header gate). When hub is
-// non-nil the core also advertises the logging capability, accepts
-// logging/setLevel, and can open an observation-only SSE stream (state owned
-// entirely by the wiring layer, not the mcp package).
-func newMCPServer(svc *Service, privileged, allowExternal bool, hub *sseHub) *mcp.Server {
+// never relaxes authentication or the protocol-version header gate). token is the
+// optional shared static bearer secret (the [mcp] token / PRAECTOR_MCP_TOKEN knob):
+// when non-empty every request must present it via the Authorization header before
+// dispatch, and a non-loopback bind with an empty token is refused at construction
+// by NewLoopbackServer; it is transport authentication only and never grants a
+// bypass of the review/acceptance/privileged gates. When hub is non-nil the core
+// also advertises the logging capability, accepts logging/setLevel, and can open an
+// observation-only SSE stream (state owned entirely by the wiring layer, not the mcp
+// package).
+func newMCPServer(svc *Service, privileged, allowExternal bool, token string, hub *sseHub) *mcp.Server {
 	b := &mcpBridge{svc: svc, privileged: privileged}
-	s := &mcp.Server{ServerName: "praector", ServerVersion: Version, Tools: b, Resources: b, AllowNonLoopback: allowExternal}
+	s := &mcp.Server{ServerName: "praector", ServerVersion: Version, Tools: b, Resources: b, AllowNonLoopback: allowExternal, Token: token}
 	if hub != nil {
 		s.Logging = hub
 		s.Streams = hub
@@ -789,7 +794,7 @@ func startMCPServer(svc *Service) (*http.Server, error) {
 	hub := newSSEHub(svc.store)
 	go hub.drain()
 	svc.store.SetEventSink(hub)
-	srv, err := mcp.NewLoopbackServer(cfg.Addr, newMCPServer(svc, cfg.Privileged, cfg.AllowExternal, hub))
+	srv, err := mcp.NewLoopbackServer(cfg.Addr, newMCPServer(svc, cfg.Privileged, cfg.AllowExternal, cfg.Token, hub))
 	if err != nil {
 		svc.store.SetEventSink(nil)
 		hub.Close()

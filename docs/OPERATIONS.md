@@ -213,13 +213,23 @@ praector daemon --max-workers 2
 When enabled, a running `praector daemon` also hosts a **loopback-only**
 (127.0.0.1) streamable-HTTP MCP listener as a background goroutine, so AI agents
 speaking MCP can drive the same durable control plane the CLI uses. It is
-**disabled by default** and **binds loopback only**; authentication/identity
-is deferred to the remote-access boundary and is not part of this local release.
-Serving a non-loopback address is a **separate, explicit, default-off**
-`allow_external` opt-in (below) and is an intentional deviation from the MCP
-specification's bind-to-loopback SHOULD — it adds **no authentication**, prints a
-loud startup warning, and only relaxes the authority gate to a DNS-rebinding/CSRF
--shaped Origin check, never access control.
+**disabled by default** and **binds loopback only**. Transport authentication is a
+shared static **bearer token** (`[mcp] token` / `PRAECTOR_MCP_TOKEN`): when one is
+configured, every MCP request — tool calls, `tools/list`, resources, and the SSE
+`GET` alike — must present `Authorization: Bearer <token>`, verified with a
+constant-time compare and rejected with HTTP 401 (plus a `WWW-Authenticate: Bearer`
+challenge) before any dispatch. This is **transport authentication only**: the token
+proves the caller holds the shared secret and grants **no** bypass of the
+review/acceptance/privileged gates; it is **not** MCP OAuth 2.1 conformance (no
+authorization server, PKCE, dynamic registration, or Protected Resource Metadata) and
+is **not** authorization. When no token is set, loopback binds run exactly as before
+(no authentication added). Serving a non-loopback address remains a **separate,
+explicit, default-off** `allow_external` opt-in (below) — an intentional deviation from
+the MCP specification's bind-to-loopback SHOULD — but a non-loopback bind now
+**requires a token**: a tokenless non-loopback bind refuses to start at bind time. With
+a token set, `allow_external` prints a loud startup warning and relaxes **only** the
+Host/Origin authority gate to a DNS-rebinding/CSRF-shaped Origin check on top of the
+token gate, never access control.
 
 Enable it in `~/.praector/config.toml`:
 
@@ -228,13 +238,14 @@ Enable it in `~/.praector/config.toml`:
 enabled = true
 addr = "127.0.0.1:8765"        # optional; loopback only by default
 privileged = false             # optional; expose privileged write tools (init/registration, pr/accept/cleanup) when the listener is already enabled
-allow_external = false         # optional; allow a NON-loopback bind addr under the reduced CSRF-shaped Origin check (default off; adds no authentication)
+allow_external = false         # optional; allow a NON-loopback bind addr under the reduced CSRF-shaped Origin check (default off; requires a token, see below)
+token = ""                     # optional; shared static bearer token gating every request (transport auth only, never authorization); a non-empty value also REQUIRES an explicit non-loopback bind to set one
 ```
 
-`enabled` is the only setting that starts the listener; `privileged` and
-`allow_external` never enable MCP by itself — they only widen the exposed tool
-surface and the bind/authority posture on an already-enabled listener,
-respectively.
+`enabled` is the only setting that starts the listener; `privileged`,
+`allow_external`, and `token` never enable MCP by themselves — they widen the exposed
+tool surface, the bind/authority posture, and the request-authentication posture on an
+already-enabled listener, respectively.
 
 or for a single invocation via the `PRAECTOR_MCP` environment override (a truthy
 token toggles enablement; any other value is treated as an explicit loopback
@@ -244,7 +255,8 @@ token toggles enablement; any other value is treated as an explicit loopback
 PRAECTOR_MCP=1 praector daemon
 PRAECTOR_MCP=127.0.0.1:9000 praector daemon
 PRAECTOR_MCP_PRIVILEGED=1 praector daemon   # on an already-enabled listener, also expose the privileged write tools (this alone does NOT start the listener)
-PRAECTOR_MCP_ALLOW_EXTERNAL=1 praector daemon   # on an already-enabled listener, permit a non-loopback addr; never auto-enabled from PRAECTOR_MCP alone
+PRAECTOR_MCP_ALLOW_EXTERNAL=1 praector daemon   # on an already-enabled listener, permit a non-loopback addr; never auto-enabled from PRAECTOR_MCP alone; a non-loopback bind additionally requires PRAECTOR_MCP_TOKEN
+PRAECTOR_MCP_TOKEN=<shared-secret> praector daemon   # gate every request with this bearer token; when set it wins over the [mcp] token from the file (an empty value leaves the file token untouched); the value is never logged
 ```
 
 The listener is decoupled from the reconcile loop and the scheduler lock. It
@@ -253,8 +265,10 @@ performs only durable Store reads and enqueue-only actions (for example
 daemon then executes); it never launches worker processes or runs a collection
 inline, and never bypasses dependency, planning, review, capability, or
 acceptance checks. By default a non-loopback address is refused at startup; the
-`allow_external` opt-in is the only exception, and it never auto-enables from a
-non-loopback `PRAECTOR_MCP` address.
+`allow_external` opt-in is the only exception, it never auto-enables from a
+non-loopback `PRAECTOR_MCP` address, and a non-loopback bind that IS permitted by
+`allow_external` additionally **requires a bearer token** (`[mcp] token` /
+`PRAECTOR_MCP_TOKEN`) or the listener refuses to start before serving a single byte.
 
 The tool/resource surface is **commandHelp-driven**: every CLI command maps to
 exactly one MCP surface item, giving command/surface coverage parity (the CLI and
@@ -294,16 +308,31 @@ HTTP header equal to that revision; a missing or unsupported header is rejected
 with HTTP 400 (Praector does not implement — and therefore does not assume — any
 older revision). `initialize` itself may omit the header.
 
-Because the listener is loopback-only and unauthenticated, it also defends
-against DNS-rebinding and related local-listener attacks: before any tool or
-resource handler runs, the request's Host/local-authority and (when present) its
-`Origin` are validated as a loopback authority (localhost, a `127.0.0.0/8`, or
-`[::1]` address, with a matching port); a foreign authority or Origin — or a
-literal `null` / otherwise-opaque Origin that names no host to validate — is
-rejected with HTTP 403. A request with no `Origin` (a non-browser client) is
-accepted on the Host check alone. This is defense in depth on top of the
-authoritative socket-bind gate that by default refuses to bind a non-loopback
-address.
+When a bearer token is configured, it is enforced at a single pre-dispatch gate that
+covers `tools/call`, `tools/list`, resources and the SSE `GET` identically, so no
+request path bypasses it: a missing, malformed (non-`Bearer` scheme), or mismatched
+token is rejected with HTTP 401 plus a `WWW-Authenticate: Bearer` challenge (RFC 6750
+§3) before any handler runs, the credential is read **only** from the `Authorization`
+header (never a query parameter or body), and it is compared with a constant-time full-
+slice compare (`crypto/subtle`, no length pre-branch). The gate is active whenever a
+token is set, **independent of the loopback/foreign flag** — a token set on a loopback
+bind still 401s an unauthenticated request — and is inert when no token is set, leaving
+that path byte-identical to the pre-token transport. The three request gates therefore
+run in one deterministic order, identical for loopback and foreign clients and for both
+`GET` and `POST`: **origin 403 → token 401 → version 400 → dispatch** (a request that
+trips all three yields 403; a valid origin with no token and a bad version yields 401;
+a valid origin with a good token and a bad version yields 400). `/health` is a separate
+mux path outside this gate and stays strictly info-free (it returns only `ok`).
+
+The listener also defends against DNS-rebinding and related local-listener attacks:
+before any tool or resource handler runs, the request's Host/local-authority and (when
+present) its `Origin` are validated as a loopback authority (localhost, a `127.0.0.0/8`,
+or `[::1]` address, with a matching port); a foreign authority or Origin — or a literal
+`null` / otherwise-opaque Origin that names no host to validate — is rejected with HTTP
+403 (the first gate above). A request with no `Origin` (a non-browser client) is accepted
+on the Host check alone. This is defense in depth on top of the authoritative socket-bind
+gate that by default refuses to bind a non-loopback address (and, on a token-permitted
+non-loopback bind, refuses to start at all without a token).
 
 The `allow_external` opt-in relaxes **only this authority gate**, and only when
 the effective bind address is genuinely non-loopback (`allow_external` **and** a
@@ -313,11 +342,11 @@ no `Origin` is dispatched, a literal `null` Origin is still rejected with 403, a
 a non-empty `Origin` must still be `http`/`https` with its port matching the
 request `Host` port. This reduced check is a **DNS-rebinding / CSRF-shaped
 defense-in-depth control only** — it does not verify the caller's identity and is
-**never authentication or access control**. Every other gate stays fully enforced
-for foreign clients: the `MCP-Protocol-Version` header requirement on both POST
+**never authentication or access control**; the bearer-token gate is the caller-identity
+control and stays fully enforced for foreign clients. Every other gate stays fully enforced
+for foreign clients too: the `MCP-Protocol-Version` header requirement on both POST
 and the SSE `GET`, the `privileged` opt-in, and the explicit-root/no-daemon-cwd
-rules. Because the authority gate runs above method dispatch, `GET` and `POST`
-cannot diverge.
+rules. Because these gates run above method dispatch, `GET` and `POST` cannot diverge.
 
 MCP operations carry **no implicit daemon cwd**. Any tool whose domain operation
 would otherwise infer a project from the working directory instead requires an
@@ -381,7 +410,9 @@ curl -NsG http://127.0.0.1:8765/mcp \
   --data-urlencode 'collection=COL-...'
 ```
 
-Add `-H 'Last-Event-ID: EVT-...'` to resume after a disconnect. Append
+Add `-H 'Last-Event-ID: EVT-...'` to resume after a disconnect. When a bearer token
+is configured, add `-H 'Authorization: Bearer <token>'` (the same header every MCP
+request needs). Append
 `--data-urlencode 'level=debug'` to also receive the muted `debug` event types
 listed below, or `--data-urlencode 'type=TASK_FAILED'` to narrow to one type.
 
@@ -393,18 +424,28 @@ Behaviour and guarantees:
   negotiation, not an exact string: the check
   (`internal/praector/mcp/transport.go:86-97`) accepts `text/event-stream` and
   honors the `*/*` and `text/*` wildcards. A plain `curl` or browser `GET` that
-  names no `Accept` header at all is therefore sending `Accept: */*` and **does
-  open the stream**; the 405 case is a `GET` whose `Accept` explicitly excludes
-  SSE (an empty header, or only non-SSE media types). This widens nothing that
-  the gates below refuse, because the `MCP-Protocol-Version` header and the
-  loopback Host/Origin authority check run first on every `GET` path.
+   names no `Accept` header at all is therefore sending `Accept: */*` and **does
+   open the stream**; the 405 case is a `GET` whose `Accept` explicitly excludes
+   SSE (an empty header, or only non-SSE media types). This widens nothing that
+   the gates below refuse, because the `MCP-Protocol-Version` header, the
+   bearer-token gate (when a token is configured), and the loopback Host/Origin
+   authority check all run first on every `GET` path.
 - A `GET` is authorized **identically to POST**: the loopback-authority gate
-  (`internal/praector/mcp/transport.go:42-45`) and the `MCP-Protocol-Version`
-  header requirement (`internal/praector/mcp/transport.go:72-74`) are enforced
+  (`internal/praector/mcp/transport.go:42-45`), the bearer-token gate
+  (`internal/praector/mcp/transport.go`, the shared pre-dispatch check), and the
+  `MCP-Protocol-Version` header requirement
+  (`internal/praector/mcp/transport.go:72-74`) are enforced
   before a single byte is written (a `GET` has no JSON-RPC body; unlike POST's
   `initialize` header exemption its version gate refuses by status code: a
   present-but-wrong revision is a 400, a missing header is the spec's 405
   no-stream refusal, never a stream). The **complete GET refusal set** is:
+  - **401** Unauthorized — when a bearer token is configured (`[mcp] token` /
+    `PRAECTOR_MCP_TOKEN`) and the request presents no, a malformed, or a
+    mismatched `Authorization: Bearer` credential; returned with a
+    `WWW-Authenticate: Bearer` challenge. It runs at the same shared pre-dispatch
+    gate as POST, so a `GET` that would otherwise 403/405/400 becomes a 401
+    unless it first trips the stricter origin gate (order origin 403 → token 401
+    → version/Accept), and zero stream bytes are written;
   - **405** Method Not Allowed — a `GET` whose `Accept` header excludes SSE (an
     empty header, or one naming only non-SSE media types; `*/*` and `text/*`
     count as advertising and open the stream), any `GET` while no
@@ -438,18 +479,25 @@ Behaviour and guarantees:
   `defaultReplayLimit = 2000`, `defaultSSELevel = "info"`, `sseLoggerName =
   "praector"` (`internal/praector/mcp_sse.go:64-70`) — overridable only in
   tests, not via config or environment.
-- **Security boundary.** Loopback binding plus the Host/Origin authority gate
-  and the mandatory `MCP-Protocol-Version` header together are the security
-  boundary. The `project` / `collection` / `type` / `level` query parameters
-  and the `logging/setLevel` level filter are **delivery filters only**, not
-  authorization or access control: any local process that reaches the loopback
-  listener can subscribe to any collection's events. Do not describe them as
-  authorization, and do not describe loopback binding as stronger than it is.
-  With the explicit `allow_external` opt-in on a non-loopback bind, the remaining
-  Origin/port checks are **CSRF/DNS-rebinding-shaped only and never
-  authorization**; the control plane stays unauthenticated, so keep
-  `[mcp] privileged = false`, prefer binding the **docker bridge IP over
-  `0.0.0.0`**, and **do not** expose the listener through a public tunnel.
+- **Security boundary.** Loopback binding plus, **when configured**, the shared
+  bearer token (`[mcp] token` / `PRAECTOR_MCP_TOKEN`), the Host/Origin authority
+  gate and the mandatory `MCP-Protocol-Version` header together are the security
+  boundary. The bearer token is **transport authentication only** — it proves the
+  caller holds the shared secret and is not authorization: presenting it grants no
+  bypass of the review/acceptance/privileged/dependency gates. When no token is set,
+  any local process that reaches the loopback listener can call it and subscribe to
+  any collection's events. The `project` / `collection` / `type` / `level` query
+  parameters and the `logging/setLevel` level filter are **delivery filters only**,
+  never authorization or access control; do not describe them (or loopback binding)
+  as stronger than they are. A token-gated loopback bind is the only posture where an
+  unauthenticated local process is locked out at the transport. With the explicit
+  `allow_external` opt-in on a **non-loopback** bind — which now also **requires a
+  token** and refuses to start without one — every request must still present the
+  bearer token, and the remaining Host/Origin/port checks are **CSRF/DNS-rebinding-
+  shaped only and never authorization**; keep `[mcp] privileged = false`, prefer
+  binding the **docker bridge IP over `0.0.0.0`**, and **do not** expose the listener
+  through a public tunnel. (A production TLS/OAuth/authorization-server boundary
+  remains deferred roadmap work.)
 - Each SSE frame carries **only** a JSON-RPC `notifications/message` — a
   JSON-RPC **response** is never written on the stream. The SSE `id:` line is
   the durable `EVT` id (so a reconnect can pass it back as `Last-Event-ID`),

@@ -486,7 +486,7 @@ func cmdDaemon(args []string) int {
 	// the reconcile loop and from scheduler.lock: it performs only Store reads and
 	// durable enqueues on the per-call state lock, and never launches processes or
 	// runs a collection. It shares the daemon's already-open store connection.
-	if LoadMCPServerConfig(cfg).Enabled {
+	if mcpCfg := LoadMCPServerConfig(cfg); mcpCfg.Enabled {
 		svc := &Service{store: store, cfg: cfg}
 		mcpSrv, e := startMCPServer(svc)
 		if e != nil {
@@ -499,7 +499,7 @@ func cmdDaemon(args []string) int {
 				fmt.Fprintf(os.Stderr, "mcp listener: %v\n", err)
 			}
 		}()
-		for _, line := range mcpBannerLines(mcpSrv.Addr) {
+		for _, line := range mcpBannerLines(mcpSrv.Addr, mcpCfg.Token != "") {
 			fmt.Println(line)
 		}
 	}
@@ -511,20 +511,29 @@ func cmdDaemon(args []string) int {
 }
 
 // mcpBannerLines returns the daemon startup banner lines for an enabled MCP
-// listener. A loopback bind prints the historical "loopback only" line
-// byte-identically. A non-loopback bind (the explicit allow_external opt-in)
-// prints the enabled line plus a loud WARNING: the unauthenticated control plane
-// becomes reachable by any host that can route to the address. It recommends
-// keeping [mcp] privileged off, prefers the docker bridge IP over 0.0.0.0, and
-// warns against public tunnels. The reduced foreign Origin/port checks are
-// DNS-rebinding/CSRF-shaped defense-in-depth only, never authentication.
-func mcpBannerLines(addr string) []string {
+// listener. tokenConfigured is whether a shared bearer token is set (the
+// [mcp] token / PRAECTOR_MCP_TOKEN knob). A loopback bind prints the historical
+// "loopback only" line byte-identically when NO token is set; when a token IS set
+// it appends that the bearer token is required. A non-loopback bind (the explicit
+// allow_external opt-in, which additionally requires a token to construct at all)
+// prints the enabled line plus a loud WARNING: the control plane becomes reachable
+// by any host that can route to the address, and every request must present the
+// bearer token — a static transport credential, NOT authorization (it never grants
+// a bypass of the review/acceptance/privileged gates). It recommends keeping
+// [mcp] privileged off, prefers the docker bridge IP over 0.0.0.0, and warns
+// against public tunnels. The remaining Host/Origin/port checks are
+// DNS-rebinding/CSRF-shaped defense-in-depth on top of the token, never
+// authorization. The token value itself is never printed.
+func mcpBannerLines(addr string, tokenConfigured bool) []string {
 	if mcp.IsLoopbackAddr(addr) {
+		if tokenConfigured {
+			return []string{fmt.Sprintf("MCP listener enabled on %s (loopback only; bearer token required)", addr)}
+		}
 		return []string{fmt.Sprintf("MCP listener enabled on %s (loopback only)", addr)}
 	}
 	return []string{
 		fmt.Sprintf("MCP listener enabled on %s", addr),
-		fmt.Sprintf("WARNING: the MCP control plane is UNAUTHENTICATED and now reachable by any host that can route to %s. Keep [mcp] privileged = OFF, prefer binding the docker bridge IP over 0.0.0.0, and do not expose this address through a public tunnel. The remaining Origin/port checks are DNS-rebinding/CSRF-shaped defense-in-depth only — they are NOT authentication or access control.", addr),
+		fmt.Sprintf("WARNING: the MCP control plane is now reachable by any host that can route to %s. Every request must present the bearer token set via [mcp] token / PRAECTOR_MCP_TOKEN (the token value is never printed); that token is transport authentication only — it is NOT authorization and grants no bypass of review/acceptance/privileged gates, and a non-loopback bind refuses to start without it. Keep [mcp] privileged = OFF, prefer binding the docker bridge IP over 0.0.0.0, and do not expose this address through a public tunnel. The remaining Host/Origin/port checks are DNS-rebinding/CSRF-shaped defense-in-depth on top of the token — they are NOT authentication or access control.", addr),
 	}
 }
 

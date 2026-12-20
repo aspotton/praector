@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +53,21 @@ func (s *Server) serveStreamable(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if !requestAuthorized(r) {
 		http.Error(w, "forbidden: request authority is not loopback", http.StatusForbidden)
+		return
+	}
+	// The static bearer-token gate runs HERE, above the method switch and above
+	// the per-method MCP-Protocol-Version 400 gate, so exactly ONE check covers the
+	// GET (SSE), the POST (tools/call, tools/list, resources) and every loopback /
+	// foreign variant identically. The deterministic order is therefore
+	// origin 403 -> token 401 -> version 400 -> dispatch, never reordered. It is
+	// enforced whenever a token is configured, INDEPENDENT of the foreign flag: a
+	// token set on a loopback bind still 401s an unauthenticated request. When no
+	// token is configured the check is inert and the path is byte-identical to the
+	// pre-token behavior. A refused request sets the RFC 6750 §3
+	// `WWW-Authenticate: Bearer` challenge and writes nothing to a handler/stream.
+	if !s.tokenAuthorized(r) {
+		w.Header().Set("WWW-Authenticate", bearerChallenge)
+		http.Error(w, "unauthorized: missing or invalid bearer token", http.StatusUnauthorized)
 		return
 	}
 	switch r.Method {
@@ -211,6 +227,44 @@ func foreignRequestAuthorized(r *http.Request) bool {
 	return authorityPort(u.Host) == authorityPort(r.Host)
 }
 
+// bearerChallenge is the RFC 6750 §3 challenge value set on every 401 the token
+// gate emits, so an HTTP client learns it must present a bearer credential.
+const bearerChallenge = "Bearer"
+
+// tokenAuthorized reports whether the request presents the configured static
+// bearer token. When no token is configured (s.Token empty) the gate is inert and
+// every request passes, leaving a tokenless server byte-identical to the pre-token
+// transport. When a token is configured the presented value is read ONLY from the
+// Authorization header (never a query parameter or the body) as the Bearer scheme
+// and compared to the configured token with a constant-time full-slice compare. The
+// compare deliberately has NO length pre-branch: subtle.ConstantTimeCompare is
+// called on the two complete slices and returns 1 only when both length and every
+// byte match, so neither an early exit nor a timing side-channel leaks the shared
+// secret (a mismatched-length token simply compares to 0). It is transport
+// authentication only — presenting the secret proves nothing about which tool may
+// be called; the privileged/review/acceptance gates are unchanged.
+func (s *Server) tokenAuthorized(r *http.Request) bool {
+	if s.Token == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(bearerToken(r)), []byte(s.Token)) == 1
+}
+
+// bearerToken extracts the bearer credential from the Authorization header,
+// matching the scheme case-insensitively per RFC 6750 §2.1 and treating the
+// remainder as the token. It returns the empty string when the header is absent,
+// names a scheme other than Bearer, or is malformed — any of which fails the
+// constant-time compare against a configured (non-empty) token. It never reads a
+// query parameter or request body, so a `?token=` value is never honored.
+func bearerToken(r *http.Request) string {
+	const prefix = "bearer "
+	v := r.Header.Get("Authorization")
+	if len(v) >= len(prefix) && strings.EqualFold(v[:len(prefix)], prefix) {
+		return strings.TrimSpace(v[len(prefix):])
+	}
+	return ""
+}
+
 // loopbackAuthority reports whether a "host[:port]" authority names a loopback
 // interface: the hostname "localhost" or a 127.0.0.0/8 or [::1] address. A bare
 // or non-loopback host is refused.
@@ -276,10 +330,23 @@ func IsLoopbackAddr(addr string) bool {
 // selects the reduced DNS-rebinding/CSRF-shaped Origin check for foreign hosts.
 // A flag-on + loopback addr leaves foreign false and stays byte-identical to the
 // strict path. The relaxation never derives authentication or access control.
+//
+// A genuinely non-loopback bind additionally requires a shared bearer token: when
+// the addr is non-loopback AND srv.Token is empty, construction FAILS with an
+// actionable error naming the PRAECTOR_MCP_TOKEN variable (never its value), reusing
+// the refusing-%q precedent. This is the fail-closed floor behind the token model — a
+// non-loopback control plane may never be served open. It is checked BEFORE the
+// handler is captured, so nothing serves a byte. A non-loopback bind that DOES set a
+// token proceeds under the reduced foreign Origin check, with every request still
+// gated by the bearer check in serveStreamable. A loopback bind (token or not) is
+// untouched.
 func NewLoopbackServer(addr string, srv *Server) (*http.Server, error) {
 	loopback := IsLoopbackAddr(addr)
 	if !loopback && !srv.AllowNonLoopback {
 		return nil, fmt.Errorf("MCP listener must bind loopback only; refusing %q (set [mcp] allow_external = true or PRAECTOR_MCP_ALLOW_EXTERNAL=1 to opt into a non-loopback bind)", addr)
+	}
+	if !loopback && srv.Token == "" {
+		return nil, fmt.Errorf("MCP listener refusing to bind non-loopback address %q without authentication: set a shared bearer token via [mcp] token or PRAECTOR_MCP_TOKEN before exposing the control plane beyond loopback (the token value is never logged)", addr)
 	}
 	// Set the derived flag on the Server BEFORE srv.Handler() captures the
 	// receiver, because serveStreamable is a *Server method and reads foreign via
