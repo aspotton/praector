@@ -479,11 +479,14 @@ func (w *GitWorkspace) latestFetchEvent(cid string) (string, Row) {
 	if w.Store == nil || cid == "" {
 		return "", nil
 	}
-	rows, err := w.Store.Query("SELECT event_type,payload_json FROM events WHERE collection_id=" + SQLLiteral(cid) + " AND event_type IN (" + SQLLiteral(baseFetchEventTypes[0]) + "," + SQLLiteral(baseFetchEventTypes[1]) + ") ORDER BY created_at DESC, id DESC LIMIT 1")
-	if err != nil || len(rows) == 0 {
+	// The selection semantics (created_at DESC, id DESC LIMIT 1 over the two base-fetch
+	// types) live in exactly one place: the store's LatestEventByTypes accessor, on the
+	// public Query path so the freshness read can never deadlock the write path.
+	row, found, err := w.Store.LatestEventByTypes(cid, baseFetchEventTypes)
+	if err != nil || !found {
 		return "", nil
 	}
-	return S(rows[0], "event_type"), JSONMap(S(rows[0], "payload_json"))
+	return S(row, "event_type"), JSONMap(S(row, "payload_json"))
 }
 
 func (w *GitWorkspace) countCommits(repo, revRange string) int {
