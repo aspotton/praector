@@ -1185,6 +1185,11 @@ type CollectionAcceptOutput struct {
 	Target     string
 	Plan       Row
 	Existing   Row
+	// Freshness is the single shared base-freshness line (BaseFreshness.Rendered()) computed
+	// exactly once for this accept call, so the CLI and MCP acceptance renderers surface the
+	// merge truth with IDENTICAL wording and cannot drift. It is reporting only: empty for a
+	// no-remote project (byte-identical output) and never gates the merge decision.
+	Freshness string
 }
 
 // CollectionAccept validates acceptance, resolves the target, and builds the
@@ -1218,7 +1223,12 @@ func (s *Service) CollectionAccept(ctx context.Context, in CollectionAcceptInput
 	if e != nil {
 		return CollectionAcceptOutput{}, e
 	}
-	return CollectionAcceptOutput{Collection: c, Project: project, Target: target, Plan: plan, Existing: existing}, nil
+	// Compute base freshness EXACTLY ONCE, network-free (BaseFreshness is local rev-list/
+	// reflog reads; remote="" so it resolves internally and short-circuits to empty for a
+	// no-remote project), and surface it as a single field so both the CLI and MCP acceptance
+	// renderers print the same string verbatim. Reporting only — it never blocks acceptance.
+	fresh := w.BaseFreshness(w.RepoRoot(project), project, c, target, "")
+	return CollectionAcceptOutput{Collection: c, Project: project, Target: target, Plan: plan, Existing: existing, Freshness: fresh.Rendered()}, nil
 }
 
 // CollectionCleanupInput is the input for `praector collection cleanup COL-ID`.

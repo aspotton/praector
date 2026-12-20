@@ -1376,6 +1376,13 @@ func cmdCollectionAccept(args []string) int {
 	} else {
 		fmt.Println("Changes:    none relative to target")
 	}
+	// Base freshness, computed once in CollectionAccept and printed verbatim: the single
+	// shared line so a human sees, before clicking merge, whether the base drifted from the
+	// remote even when the local ff-only math still looks valid. Empty for a no-remote
+	// project (byte-identical output); reporting only, it never gates the decision.
+	if accOut.Freshness != "" {
+		fmt.Println(accOut.Freshness)
+	}
 	if existing != nil {
 		if S(existing, "source_commit") != S(plan, "source_commit") {
 			return fail(fmt.Errorf("Collection was previously accepted from %s, but its branch now points to %s. Refusing to silently re-accept mutated completed work.", shortSHA(S(existing, "source_commit")), shortSHA(S(plan, "source_commit"))))
