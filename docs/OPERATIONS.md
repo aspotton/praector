@@ -1283,6 +1283,36 @@ praector collection accept COL-... --dry-run
 praector collection accept COL-...
 ```
 
+### Zombie `dolt` processes pile up beside a PID-1 daemon
+
+When the `praector` daemon runs as container PID 1 with no init process, the count of
+`Z`-state (zombie) `dolt` processes grows steadily at roughly the query rate, each with
+the daemon as `PPid`, until PIDs are exhausted:
+
+```bash
+ps -eo stat,comm | awk '$1 ~ /Z/ && $2 ~ /dolt/' | wc -l   # watch it climb before/after a query loop
+```
+
+The leak is invisible because the daemon's own reaping is correct — Dolt, not Praector,
+spawns the offender. Each `dolt` query may fork a detached `dolt send-metrics` telemetry
+process that a reaperless PID 1 never reaps. The daemon's logs and exit codes stay clean,
+so nothing points at it.
+
+As config-independent insurance, `praector` now sets `DOLT_DISABLE_EVENT_FLUSH` in its own
+environment at process startup **only if it is not already present** (presence-based, the
+way Dolt reads it; an operator-set value — including an empty string — is never overwritten
+or cleared). Because every child inherits the daemon's environment (see
+[OpenCode process environment](#opencode-process-environment)), the suppressed fork then
+applies to daemon queries, worker-launched `praector` shims, and operator one-shots alike.
+This is insurance, not a replacement for a real init.
+
+The complete deployment-side remedy is still to give the container a **real init** — for
+example Compose `init: true` — so orphaned children are reaped regardless of source. Adding
+`dolt config --global --add metrics.disabled true` is worth doing, but on the bundled Dolt
+(2.8.x) it does **not** by itself stop the detached fork, so do not rely on it alone. The
+`DOLT_DISABLE_EVENT_FLUSH` env var plus a real init are the version-stable fixes.
+See issue #12.
+
 ## Development/test reset
 
 For isolated testing, prefer a disposable `PRAECTOR_HOME`:

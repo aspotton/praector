@@ -193,6 +193,26 @@ func BoolEnv(name string, def bool) bool {
 	return !(v == "0" || v == "false" || v == "no" || v == "off")
 }
 
+// doltDisableEventFlushEnv is Dolt's own telemetry opt-out key. Dolt reads it with
+// os.LookupEnv and treats mere PRESENCE (any value, including the empty string) as the
+// signal to skip flushEventsDir's detached `dolt send-metrics` fork — the orphan a
+// reaperless PID-1 container daemon never reaps. See GitHub issue #12.
+const doltDisableEventFlushEnv = "DOLT_DISABLE_EVENT_FLUSH"
+
+// EnsureDoltEventFlushSuppressed sets doltDisableEventFlushEnv to "1" in this process's
+// environment ONLY WHEN the key is absent, so every child dolt query inherits the
+// suppression of Dolt's detached event-flush spawn. The predicate is presence-based
+// (os.LookupEnv), never value/truthiness based, to match how Dolt reads the variable:
+// an operator who already set it — to any value, including the empty string — is left
+// byte-identical and is never overwritten or cleared. It is called exactly once, as the
+// first statement of Main, before any subcommand dispatch.
+func EnsureDoltEventFlushSuppressed() {
+	if _, present := os.LookupEnv(doltDisableEventFlushEnv); present {
+		return
+	}
+	_ = os.Setenv(doltDisableEventFlushEnv, "1")
+}
+
 func PathListWithout(pathList string, roots ...string) string {
 	out := []string{}
 	for _, p := range filepath.SplitList(pathList) {

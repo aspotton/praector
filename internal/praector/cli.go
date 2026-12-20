@@ -1643,6 +1643,7 @@ Use praector --version for the native build version.
 }
 
 func Main(args []string) int {
+	EnsureDoltEventFlushSuppressed()
 	if maybePrintCommandHelp(args) {
 		return 0
 	}
