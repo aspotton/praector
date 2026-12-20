@@ -1,12 +1,22 @@
 package praector
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
+
+// conformanceToken is the shared bearer token this seam configures on the live,
+// daemon-wired MCP listener (via PRAECTOR_MCP_TOKEN, env-wins over the file) so the
+// authoritative official-client oracle is exercised THROUGH the bearer gate, not just
+// against an inert tokenless listener.
+const conformanceToken = "conformance-oracle-bearer-token"
 
 // TestMCPOfficialClientInteroperability is the AUTHORITATIVE independent
 // conformance path: it drives the SAME loopback MCP listener a running daemon
@@ -37,6 +47,16 @@ import (
 // are authoritative. The official client is never a runtime module dependency;
 // Praector's own in-process Go tests are additional non-authoritative coverage,
 // not this oracle.
+//
+// The seam is token-aware: it starts its listener with PRAECTOR_MCP_TOKEN set, so
+// the live control plane the official client connects to is bearer-gated. A
+// deterministic stdlib HTTP probe first pins both directions of the gate on that
+// live listener (WITHOUT a token every request is refused 401 + a WWW-Authenticate:
+// Bearer challenge before any JSON-RPC byte; WITH a valid Bearer header it
+// dispatches), and every Inspector invocation then presents the header via
+// `--header`, so the independent official (non-Go) client is proven to interoperate
+// THROUGH the bearer gate, not merely against a tokenless one. This exercises the
+// external-conformance oracle against the token, the gap a tokenless seam left open.
 func TestMCPOfficialClientInteroperability(t *testing.T) {
 	inspector := strings.TrimSpace(os.Getenv("PRAECTOR_MCP_INSPECTOR"))
 	if inspector == "" {
@@ -55,6 +75,7 @@ func TestMCPOfficialClientInteroperability(t *testing.T) {
 	}
 
 	t.Setenv("PRAECTOR_MCP", "127.0.0.1:0")
+	t.Setenv("PRAECTOR_MCP_TOKEN", conformanceToken)
 	srv, err := startMCPServer(svc)
 	if err != nil {
 		t.Fatal(err)
@@ -67,10 +88,43 @@ func TestMCPOfficialClientInteroperability(t *testing.T) {
 	defer srv.Close()
 	url := "http://" + ln.Addr().String() + "/mcp"
 
+	// Deterministic both-directions bearer gate on the live daemon-wired listener,
+	// independent of the Inspector's own header handling. A 401 is a pre-dispatch
+	// HTTP-status fact, so a stdlib client is authoritative for the refusal; the
+	// official-client WITH-header interop is proven by the Inspector run below.
+	bearerProbe := func(auth string) (int, http.Header, string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header, string(b)
+	}
+	if code, h, b := bearerProbe(""); code != http.StatusUnauthorized || h.Get("WWW-Authenticate") != "Bearer" || strings.Contains(b, "jsonrpc") {
+		t.Fatalf("official-client bearer gate: unauthenticated request must be 401 + Bearer challenge with zero JSON-RPC bytes, got code=%d challenge=%q body=%q", code, h.Get("WWW-Authenticate"), b)
+	}
+	if code, _, b := bearerProbe("Bearer " + conformanceToken); code != http.StatusOK || !strings.Contains(b, "jsonrpc") {
+		t.Fatalf("official-client bearer gate: a valid Bearer token must dispatch (200 + JSON-RPC body), got code=%d body=%q", code, b)
+	}
+
 	fields := strings.Fields(inspector)
+	// Every official-client surface presents the bearer token via `--header`, so the
+	// authoritative independent oracle connects THROUGH the token gate (the Inspector
+	// CLI's `--header` flag passes an extra HTTP request header).
 	run := func(name string, extra ...string) {
 		t.Helper()
-		args := append(append([]string{}, fields[1:]...), url)
+		args := append(append(append([]string{}, fields[1:]...), "--header", "Authorization: Bearer "+conformanceToken), url)
 		args = append(args, extra...)
 		cmd := exec.Command(fields[0], args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
