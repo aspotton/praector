@@ -467,3 +467,51 @@ func TestRemoteResolverSharedLadderAgreement(t *testing.T) {
 		})
 	}
 }
+
+// R5: the auto-Closes inference is guarded to a single DISTINCT github.com issue. Repeated
+// identical URLs still close (AC7); several distinct issues reference only (no keyword) with an
+// explicit no-auto-close note; a non-github.com /issues/N URL gains NO closing keyword.
+func TestPRLinkGuardsClosingKeyword(t *testing.T) {
+	tasks := Rows{{"profile": "implement", "status": "COMPLETE", "title": "i", "result": Row{"pr_summary": "s"}}}
+	build := func(obj string) string {
+		return BuildPullRequestBody(Row{"id": "COL-1", "title": "T", "objective": obj, "integration_branch": "i"}, tasks, "abcdef123456")
+	}
+	// Single github issue -> reference + close (AC7 preserved).
+	single := build("Fix per https://github.com/o/r/issues/10.")
+	if !strings.Contains(single, "- Closes: https://github.com/o/r/issues/10") {
+		t.Fatalf("single distinct issue must still close:\n%s", single)
+	}
+	// Repeated SAME url -> still exactly one close (distinct-identity, not occurrence).
+	dup := build("See https://github.com/o/r/issues/10 and again https://github.com/o/r/issues/10.")
+	if !strings.Contains(dup, "- Closes: https://github.com/o/r/issues/10") {
+		t.Fatalf("a repeated identical URL must still close:\n%s", dup)
+	}
+	if n := strings.Count(dup, "- Closes:"); n != 1 {
+		t.Fatalf("repeated URL must emit exactly one Closes keyword, got %d:\n%s", n, dup)
+	}
+	// Two DISTINCT github issues -> references only, no closing keyword, explicit note.
+	multi := build("Relates https://github.com/o/r/issues/10 and supersedes https://github.com/o/r/issues/11")
+	if strings.Contains(multi, "- Closes:") || strings.Contains(multi, "Closes ") {
+		t.Fatalf("multi-distinct issues must NOT emit any closing keyword:\n%s", multi)
+	}
+	for _, u := range []string{"issues/10", "issues/11"} {
+		if !strings.Contains(multi, u) {
+			t.Fatalf("multi case must reference %s:\n%s", u, multi)
+		}
+	}
+	if !strings.Contains(multi, "none are auto-closed") {
+		t.Fatalf("multi case must state nothing is auto-closed:\n%s", multi)
+	}
+	// A non-github /issues/N URL gains no keyword (and is not referenced).
+	gitlab := build("See https://gitlab.com/o/r/issues/10 for context")
+	if strings.Contains(gitlab, "Closes") || strings.Contains(gitlab, "gitlab.com/o/r/issues/10") {
+		t.Fatalf("a non-github.com issue URL must gain no closing keyword or reference:\n%s", gitlab)
+	}
+	// Trailing sentence punctuation must be stripped from the emitted link.
+	punct := build("Fix https://github.com/o/r/issues/10.")
+	if !strings.Contains(punct, "- Closes: https://github.com/o/r/issues/10\n") && !strings.HasSuffix(strings.TrimSpace(punct), "issues/10") {
+		if strings.Contains(punct, "issues/10.") {
+			t.Fatalf("trailing punctuation must be stripped:\n%s", punct)
+		}
+	}
+}
