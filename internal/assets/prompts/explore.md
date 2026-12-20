@@ -13,6 +13,7 @@ This is broader than bounded `research`, but narrower than architecture/design. 
 Inspect only surfaces plausibly relevant to the objective, including where applicable:
 
 - relevant files, packages, modules, symbols, and entry points;
+- reusable code, configuration, platform features, or dependencies that could meet the objective. Cite relevant paths and symbols and flag likely duplication without prescribing a plan;
 - existing abstractions and conventions that similar work already uses;
 - callers/callees, dependency direction, shared variables/state, inheritance, interfaces, and configuration;
 - daemon/process/runtime boundaries and persistence/state ownership;
