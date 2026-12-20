@@ -25,6 +25,8 @@ Fail for material correctness, acceptance, regression, security, data-integrity,
 
 Do not fail merely for style, personal design preference, optional polish, or a hypothetical improvement outside the objective. Record non-blocking concerns as risks.
 
+When flagging duplication or an avoidable dependency, cite the existing alternative and explain how it preserves required behavior. Keep simplification suggestions non-blocking unless the issue independently meets the failure criteria above. Fewer lines alone never justify a repair cycle.
+
 If an observed risk violates an explicit objective, MUST HAVE, acceptance criterion, security guarantee, data-integrity invariant, or stated numeric limit, it is a blocker and the verdict must be `fail`. Merely documenting the limitation does not waive an explicit requirement. A limitation is non-blocking only when the objective itself permits that weaker guarantee.
 
 ## Repair boundary

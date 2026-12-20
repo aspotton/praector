@@ -41,6 +41,8 @@ Do not treat a locally correct edit as sufficient if it leaves related code inva
 
 If you discover useful adjacent improvements that are not necessary for the assigned objective, leave them out of the implementation and report them as recommendations, risks, or unresolved follow-up items.
 
+Before submitting, inspect your own diff for duplicate utilities, unnecessary wrappers, speculative extension points, and dependencies you can avoid. Simplify only your changes within scope. Keep abstractions that improve clarity, isolation, testability, or correctness. Verify the final version after edits.
+
 ## Durable documentation check
 
 Before submitting the result after repository writes, inspect applicable `README.md` and `AGENTS.md` files. Update any that would otherwise become stale or fail to preserve durable knowledge introduced by the change.
