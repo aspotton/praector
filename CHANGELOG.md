@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+## [0.4.1] - 2026-12-20
+
 - Added a **once-per-Collection origin base refresh** so a Collection is never silently
   planned or delivered against a stale base (resolves issue #10). When a Collection's
   integration branch is **first created**, `GitWorkspace.EnsureCollection`'s
