@@ -270,11 +270,19 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 	"collection pr deliver": {toolName: "praector_collection_pr_deliver", privileged: true, desc: "Execute a saved PR plan by plan_id: re-validate (collection COMPLETE + independent review PASS on the plan head), consume it once, push the plan-pinned branch, and create/reuse the PR. No merge, no remote branch deletion.",
 		schema: objectSchema(map[string]any{"plan_id": stringProp, "reason": stringProp, "open": boolProp}, "plan_id"),
 		call: func(s *Service, raw json.RawMessage) (string, error) {
-			var a struct{ PlanID, Reason string }
+			// plan_id/reason/open are explicitly tagged (the init tool above is the
+			// precedent) because Go's encoding/json folds case but never ignores the
+			// underscore, so an untagged PlanID silently fails to bind the advertised
+			// "plan_id" key; threading Open mirrors the CLI --open so the surfaces agree.
+			var a struct {
+				PlanID string `json:"plan_id"`
+				Reason string `json:"reason"`
+				Open   bool   `json:"open"`
+			}
 			if err := bindArgs(raw, &a); err != nil {
 				return "", err
 			}
-			out, e := s.CollectionPRDeliver(context.Background(), CollectionPRDeliverInput{PlanID: a.PlanID, Reason: a.Reason})
+			out, e := s.CollectionPRDeliver(context.Background(), CollectionPRDeliverInput{PlanID: a.PlanID, Reason: a.Reason, Open: a.Open})
 			if e != nil {
 				return "", e
 			}

@@ -2,6 +2,7 @@ package praector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,6 +156,55 @@ func planForFixture(t *testing.T, f *deliverFixture, headSHA string) string {
 		t.Fatal(err)
 	}
 	return S(plan, "id")
+}
+
+// (a) The MCP tool praector_collection_pr_deliver must actually BIND its advertised
+// plan_id and HONOR open, proven THROUGH the real mcpBridge (CallTool), not merely the
+// service input. Driving the tool surface with a recording PullRequestProvider shows
+// provider.Open ran when open=true and did NOT run when open is absent. This genuinely
+// can-fail on the pre-fix handler: it parsed an untagged struct{PlanID, Reason}, so the
+// advertised "plan_id" key (encoding/json folds case but never ignores the underscore)
+// bound to an empty PlanID and the call errored on "no such PR plan" BEFORE ever reaching
+// the Open branch — and the advertised-but-discarded open was never observable. The load-
+// bearing positive leg goes through CallTool (planner_directive:2); the Open-absent
+// negative leg reuses a second real delivery through the same bridge.
+func TestCollectionPRDeliverToolBindsOpenThroughBridge(t *testing.T) {
+	f := newDeliverFixture(t)
+	var order []string
+	prov := &deliverProvider{order: &order}
+	installDeliverSeams(t, prov, func(context.Context, string, string, string) error { return nil })
+	b := &mcpBridge{svc: f.svc, privileged: true}
+
+	// Positive leg: open=true through the tool surface must bind plan_id AND run Open.
+	args, err := json.Marshal(map[string]any{"plan_id": planForFixture(t, f, f.integrationHead), "open": true, "reason": "mcp open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, e := b.CallTool("praector_collection_pr_deliver", args)
+	if e != nil {
+		t.Fatalf("deliver via CallTool must succeed once plan_id binds: %v", e)
+	}
+	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "/pull/7") {
+		t.Fatalf("deliver result must report the created PR url, got %#v", res.Content)
+	}
+	if !strings.Contains(strings.Join(order, ","), "Open") {
+		t.Fatalf("provider.Open must run when the tool is given open=true; order=%v", order)
+	}
+
+	// Negative leg: a second real delivery through the same tool surface WITHOUT open
+	// must succeed but must NOT invoke provider.Open (the CLI's absent-flag default).
+	order = nil
+	prov.existing = &PullRequest{Number: 9, URL: "https://github.com/o/r/pull/9", State: "OPEN", HeadBranch: f.integrationName}
+	args2, err := json.Marshal(map[string]any{"plan_id": planForFixture(t, f, f.integrationHead), "reason": "no open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, e := b.CallTool("praector_collection_pr_deliver", args2); e != nil {
+		t.Fatalf("second deliver via CallTool must succeed: %v", e)
+	}
+	if strings.Contains(strings.Join(order, ","), "Open") {
+		t.Fatalf("provider.Open must NOT run when open is absent; order=%v", order)
+	}
 }
 
 // (c) FindForHead runs BEFORE Create on a first delivery, and a retry updates an
