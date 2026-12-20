@@ -53,7 +53,7 @@ check:
 	$(GO) vet ./...
 	$(GO) test ./...
 
-# Native smoke checks. NOTE: these six invocations and the CGO_ENABLED=0
+# Native smoke checks. NOTE: these seven invocations and the CGO_ENABLED=0
 # -trimpath -ldflags="$(LDFLAGS)" build flags are re-implemented by the
 # macos/windows legs of .github/workflows/ci.yml (GNU make is not preinstalled
 # on windows-latest). Edit both files together; keep them byte-equivalent.
@@ -61,6 +61,7 @@ smoke: build
 	$(HOST_BIN) --version
 	$(HOST_BIN) --help >/dev/null
 	$(HOST_BIN) collection pr --help >/dev/null
+	$(HOST_BIN) collection pr deliver --help >/dev/null
 	$(HOST_BIN) task request --help >/dev/null
 	$(HOST_BIN) profile list >/dev/null
 	$(HOST_BIN) profile show implement >/dev/null

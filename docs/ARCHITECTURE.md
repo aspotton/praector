@@ -462,13 +462,15 @@ A `COMPLETE` Collection is an acceptance-grade reviewed candidate. Publishing th
 ```text
 Collection COMPLETE
       │
-      ├── praector collection pr ──> external PR delivery record
-      │                            (Collection remains COMPLETE)
+      ├── praector collection pr ──> durable pr_plans row (plan) ──> praector collection pr deliver ──> external PR + COLLECTION_PR_DELIVERED event
+      │   (plan step; validates, builds copy, pins every delivery pointer) (execute step; consumes the plan once, pushes, creates/updates the PR)
       │
       └── praector collection accept -> acceptance record / target integration
 ```
 
-PR delivery always uses the Collection integration branch as the head. Task branches are never the external review boundary. Existing PRs are reused by head branch/provider identity, which lets `collection revise` update the same open PR after fresh reviewed work.
+PR delivery is a plan/execute handshake. The plan step (`collection pr`, and the MCP `collection_pr` tool) persists a durable `pr_plans` row pinning the Collection id, head SHA, base, remote, source branch, title/body, and draft flag and returns a `plan_id`; the sole execute step (`collection pr deliver` / `praector_collection_pr_deliver`) accepts only that `plan_id` plus a free-text reason and derives **every** pointer from the stored row (zero caller pointers). It re-validates the Collection **named in the plan row** (COMPLETE + independent review `PASS` on the plan's head SHA), consumes the plan exactly once via a guarded `UPDATE ... WHERE consumed_at IS NULL` under the store lock, pushes the pinned branch, and creates-or-updates the PR **FindForHead-first** so retries update rather than duplicate — never merging and never deleting a remote branch. The "review `PASS` on the same head SHA" check is one named helper reused by both the plan and deliver paths; the plan's stored `gate_verdicts` are informational and the authoritative gate is the live re-validation at delivery.
+
+PR delivery always uses the Collection integration branch as the head. Task branches are never the external review boundary. Existing PRs are reused by head branch/provider identity, which lets `collection revise` update the same open PR after fresh reviewed work (a re-plan + re-deliver).
 
 
 `COMPLETE` means the durable work graph finished successfully. It does not mean the result has been accepted into `main`/`master`.
@@ -594,8 +596,13 @@ The design leaves room for later additions without making them current dependenc
     behind a separate, default-off `privileged` opt-in
     (decisions DEC-1580dff0e0 / DEC-9997d2394f / DEC-28fcd38435 / DEC-aacb7bfc23).
     `pr`/`accept` only run the durable acceptance/PR validation and return the plan
-    and never push, merge, or implicitly accept, while `cleanup` performs real
-    worktree/branch removal and `init` performs real project registration.
+    (and `pr` also persists a durable `pr_plans` row returning a `plan_id`) and never
+    push, merge, or implicitly accept, while the separate `pr deliver` performs the
+    real branch push + PR create/update from a stored plan (FindForHead-first, so
+    retries update; never a merge verb and never a remote-branch deletion, targeting
+    the Collection named in the plan row and consuming it exactly once via a guarded
+    store-lock UPDATE), `cleanup` performs real worktree/branch removal and `init`
+    performs real project registration.
     The listener advertises only the single MCP protocol revision it implements
     and meets a well-formed request naming a non-empty older/newer/unknown
     revision with a **counter-offer** — a successful result advertising the
@@ -604,7 +611,9 @@ The design leaves room for later additions without making them current dependenc
     edge being a documented fail-closed hardening), requires a matching
     `MCP-Protocol-Version` header on
     post-`initialize` requests (HTTP 400 otherwise), and — because it is
-    loopback-only and unauthenticated — validates each request's Host/Origin as a
+    loopback-only by default (optionally gated by the shared `[mcp] token` /
+    `PRAECTOR_MCP_TOKEN` bearer when set, header-only and constant-time verified at
+    the single pre-dispatch gate) — validates each request's Host/Origin as a
     loopback authority before dispatch (HTTP 403 on a foreign, literal `null`, or
     otherwise-opaque Origin), as DNS-rebinding defense in depth on top of the
     socket-bind gate. Under the `allow_external` foreign mode a reduced

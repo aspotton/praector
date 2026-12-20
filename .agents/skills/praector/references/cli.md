@@ -28,9 +28,10 @@ Every `praector` command and its exact usage line (copied verbatim from `command
 | `collection show` | `Usage: praector collection show COL-ID` | `COL-ID` | JSON output (policy, revisions, acceptance). | [Collection lifecycle](../../../../docs/CLI.md#collection-lifecycle) |
 | `collection revise` | `Usage: praector collection revise COL-ID --reason TEXT [--detach] [--max-workers N]` | `COL-ID` | `--reason` is **required**; reopens a COMPLETE, unaccepted collection. | [Revise](../../../../docs/CLI.md#revise) |
 | `collection diff` | `Usage: praector collection diff COL-ID [--target BRANCH] [--stat]` | `COL-ID` | `--stat` is the safe preview before accept/pr. | [Diff](../../../../docs/CLI.md#diff) |
-| `collection pr` | `Usage: praector collection pr COL-ID [--draft] [--title TITLE] [--base BRANCH] [--remote REMOTE] [--dry-run] [--refresh-copy] [--open]` | `COL-ID` | **Real push/PR** — needs explicit authorization; preview with `--dry-run`. | [Pull request](../../../../docs/CLI.md#pull-request) |
+| `collection pr` | `Usage: praector collection pr COL-ID [--draft] [--title TITLE] [--base BRANCH] [--remote REMOTE] [--dry-run] [--refresh-copy] [--open]` | `COL-ID` | **Plan only** — validates and persists a durable PR plan (`plan_id`); preview with `--dry-run`. Execution is `collection pr deliver`. | [Pull request](../../../../docs/CLI.md#pull-request) |
+| `collection pr deliver` | `Usage: praector collection pr deliver PLAN_ID [--reason TEXT] [--open]` | `PLAN_ID` | **Real push/PR** from a saved plan — explicit authorization; re-validates + consumes the plan once; never merges or deletes a remote branch. | [Pull request delivery](../../../../docs/CLI.md#pull-request-delivery) |
 | `collection accept` | `Usage: praector collection accept COL-ID [--target BRANCH] [--no-ff] [--dry-run] [--cleanup] [--delete-branches]` | `COL-ID` | **Real fast-forward accept** — explicit authorization; `--no-ff`/`--delete-branches` are opt-ins. | [Accept](../../../../docs/CLI.md#accept) |
-| `collection cleanup` | `Usage: praector collection cleanup COL-ID [--delete-branches] [--force]` | `COL-ID` | **Really removes worktrees**; never deletes unaccepted branches. | [Cleanup](../../../../docs/CLI.md#cleanup) |
+| `collection cleanup` | `Usage: praector collection cleanup COL-ID [--delete-branches] [--force]` | `COL-ID` | **Really removes worktrees**; collection branches deleted only when accepted or explicitly discarded — task branches stay freely cleanable. | [Cleanup](../../../../docs/CLI.md#cleanup) |
 | `profile list` | `Usage: praector profile list` | none | Lists profiles and capability mode. | [Profile](../../../../docs/CLI.md#profile) |
 | `profile show` | `Usage: praector profile show PROFILE` | `PROFILE` | Prints inherited global + role contracts. | [Profile](../../../../docs/CLI.md#profile) |
 | `project list` | `Usage: praector project list` | none | Start here when the Project is unknown. | [Project](../../../../docs/CLI.md#project) |
@@ -105,13 +106,13 @@ Coverage is intentionally 1:1 (`commandHelp` → `serviceOps` → MCP surface), 
 
 ## Where the CLI is stronger, not just differently named
 
-- `praector collection pr COL-*` really pushes and creates/reuses the GitHub PR (`gh` required); MCP `praector_collection_pr` only returns a plan. Use `--dry-run` first, and `--refresh-copy` to update an existing PR body.
+- `praector collection pr COL-*` is the **plan step**: it validates, builds the PR copy, and persists a durable `pr_plans` row returning a `plan_id`; it does **not** push or create a PR. `praector collection pr deliver PLAN_ID --reason TEXT` is the **execute step**: it re-validates the collection named in the plan, consumes the plan exactly once, pushes the plan-pinned branch, and creates/reuses the GitHub PR (`gh` required). MCP `praector_collection_pr` returns the plan (+`plan_id`) and `praector_collection_pr_deliver` performs the same delivery, both behind the privileged opt-in.
 - `praector collection accept COL-*` really fast-forwards the target and records acceptance; MCP `praector_collection_accept` only returns a plan. `--no-ff` and `--delete-branches` are explicit opt-ins.
-- `praector collection cleanup COL-*` really removes worktrees; the MCP tool needs the privileged opt-in while the CLI has no such gate — the authorization check is you.
+- `praector collection cleanup COL-*` really removes worktrees; the MCP tool needs the privileged opt-in while the CLI has no such gate — the authorization check is you. Collection branches are deleted only when the collection is accepted or carries an explicit discard record; task branches stay freely cleanable.
 - `praector logs T-* --tail N` tails real Attempt output, including a running Attempt; MCP exposes only log metadata.
 - `praector init` registers the current repository from cwd; the MCP tool requires an absolute `root_path`.
 
-Because these side effects are real, never run `collection pr`, `collection accept`, `collection cleanup`, or `init` on inference. Confirm the user's request authorizes that specific effect, prefer the documented preview first (`--dry-run`, `--stat`, `collection show`), and state what actually changed.
+Because these side effects are real, never run `collection pr deliver`, `collection accept`, `collection cleanup`, or `init` on inference. Confirm the user's request authorizes that specific effect, prefer the documented preview first (`collection pr --dry-run`, `collection diff --stat`, `collection show`), and state what actually changed.
 
 ## Poll vs. push for state changes
 

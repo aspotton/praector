@@ -212,7 +212,7 @@ praector collection pr COL-ID \
   [--open]
 ```
 
-Publishes a reviewed `COMPLETE` Collection integration branch as a GitHub pull request using the authenticated `gh` CLI. The command applies the same acceptance-grade validation used by direct acceptance: every completed implementation must have a completed independent review with `verdict=pass`, and required critic freshness must be current.
+`praector collection pr` is the **plan step** of the pull-request handshake. It validates the reviewed `COMPLETE` Collection with the same acceptance-grade checks used by direct acceptance (every completed implementation needs a completed independent `verdict=pass` review; required critic freshness must be current), assembles the deterministic PR copy, and — unless `--dry-run` — **persists a durable `pr_plans` row and prints its `plan_id`**. It does not push and does not create or change a pull request; execution is [`collection pr deliver`](#pull-request-delivery). The MCP `praector_collection_pr` tool is plan-only too and now returns the `plan_id`.
 
 Defaults:
 
@@ -230,9 +230,22 @@ Idempotency:
 - a closed/merged PR is never silently replaced with a duplicate;
 - a directly accepted or already-contained candidate cannot create a redundant new PR.
 
-`--dry-run` performs no push and no GitHub/Dolt mutation. `--draft`, `--title`, and `--base` are creation-time semantics; reruns preserve the existing PR contract. Existing open PR bodies are not overwritten by default; `--refresh-copy` explicitly replaces the body with the current deterministic Praector-generated copy. `--open` opens the resulting PR in the browser.
+`--dry-run` performs no push and no GitHub/Dolt mutation (and, unlike a real plan step, persists no `pr_plans` row). `--draft`, `--title`, and `--base` are creation-time semantics captured into the plan. Existing open PR bodies are not overwritten by default. A `--dry-run` plan's displayed copy is byte-identical to a persisted plan's.
 
 PR delivery does **not** call `praector collection accept`; Collection execution state, PR delivery state, and direct acceptance records remain distinct.
+
+### Pull request delivery
+
+```bash
+praector collection pr deliver PLAN_ID [--reason TEXT] [--open]
+```
+
+`praector collection pr deliver` is the **execute step**: it takes **only** a `PLAN_ID` (the one printed by the plan step) plus an optional free-text `--reason`, and derives base, remote, source branch, ref range and the Collection id **entirely from the stored `pr_plans` row** — there are no caller-supplied pointers, so a stale plan can never be delivered against another Collection's state. Against the Collection **named in the plan row** it re-validates that the Collection is `COMPLETE` and that the independent implementation review `PASS`es on the **same head SHA** the plan attested (the live integration-branch commit is compared to the pinned `head_sha`), then consumes the plan exactly once via a guarded update. It pushes the plan-pinned branch to the plan-pinned remote, and **FindForHead-first** creates a new PR or updates an existing open one (retries update instead of duplicating), maps the plan's `--draft` to a draft, records a durable `COLLECTION_PR_DELIVERED` event carrying `plan_id` + head SHA + PR URL + reason, and prints the URL.
+
+- A consumed `PLAN_ID` is rejected for a second delivery (the consume is the exactly-once arbiter under a store lock, not a read-then-write).
+- A plan whose pinned `head_sha` no longer equals the Collection integration branch's current commit is rejected and left unconsumed — re-plan first.
+- Delivery invokes **only** push and PR create/update; it **never** merges and **never** deletes a remote branch.
+- The MCP `praector_collection_pr_deliver` tool (privileged, same gate class as `praector_collection_pr`) performs the identical delivery.
 
 ### Accept
 
@@ -267,10 +280,12 @@ See [WORKSPACES.md](WORKSPACES.md#acceptance).
 praector collection cleanup COL-ID [--delete-branches] [--force]
 ```
 
-Default behavior removes Praector worktrees for a completed, accepted Collection.
+Default behavior removes Praector worktrees for a completed Collection.
 
-- `--force` allows worktree cleanup before acceptance.
-- branch deletion still requires an acceptance record and only deletes branches whose tips are reachable from the accepted target.
+- `--force` allows **worktree** cleanup before acceptance; it is a worktree-only bypass and never relaxes the collection-branch guard below.
+- **Task branches stay freely cleanable**: once a Collection is `COMPLETE`, its integrated task branches are deleted with the non-forcing `git branch -d` (merged-only, reachable from the target) without requiring acceptance.
+- **The Collection integration branch is the only acceptance-gated branch.** It is deleted only when the Collection has been accepted, **or** when it carries an explicit **discard** record — a live collection-scoped `decisions` row whose statement includes the marker `praector:collection-discarded` (record it with `praector decision add`). This is deliberately a non-status durable record, not a new Collection status.
+- Branch deletion is always merged-only and reachable-from-target; nothing here force-deletes or removes a remote branch.
 
 ## Project
 

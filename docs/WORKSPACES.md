@@ -203,7 +203,7 @@ For GitHub review workflows, a completed candidate should normally be published 
 praector collection pr COL-...
 ```
 
-The command requires the same acceptance-grade `COMPLETE` state as `collection accept`, pushes the Collection integration branch, and creates or reuses a GitHub PR whose head is that branch. Individual `praector/tasks/...` branches are implementation details and are not the PR boundary.
+The plan step requires the same acceptance-grade `COMPLETE` state as `collection accept` and persists a `pr_plans` row; the separate [`collection pr deliver`](CLI.md#pull-request-delivery) step pushes the Collection integration branch and creates or reuses a GitHub PR whose head is that branch (FindForHead-first, so retries update the existing open PR). Individual `praector/tasks/...` branches are implementation details and are not the PR boundary.
 
 PR delivery does not merge or accept the Collection. It records delivery metadata in Dolt while the Collection remains `COMPLETE`. If human review requests a change, use:
 
@@ -211,9 +211,9 @@ PR delivery does not merge or accept the Collection. It records delivery metadat
 praector collection revise COL-... --reason "Concrete requested correction"
 ```
 
-After fresh implementation/review returns the Collection to `COMPLETE`, rerun `praector collection pr COL-...`; Praector pushes the same integration branch so the open PR updates naturally.
+After fresh implementation/review returns the Collection to `COMPLETE`, rerun `praector collection pr COL-...` to create a new plan (the old plan token stays consumed) and `praector collection pr deliver <new_plan_id>`; Praector pushes the same integration branch so the open PR updates naturally.
 
-`--dry-run` previews base/head/title/body without pushing. `--draft`, `--title`, `--base`, `--remote`, and `--open` cover the initial GitHub publication workflow.
+`collection pr --dry-run` previews base/head/title/body without persisting or pushing. A `plan_id` from a real plan step, plus the flags captured into it (`--draft`, `--title`, `--base`, `--remote`), drive the `collection pr deliver` execution; `--open` opens the delivered PR in the browser.
 
 If the PR is eventually merged externally, `praector collection accept COL-...` can still record acceptance using the existing `already-contained` path because the target now contains the exact Collection source commit.
 
@@ -320,13 +320,23 @@ To also delete merged Praector branches:
 praector collection cleanup COL-... --delete-branches
 ```
 
-Branch deletion is conservative:
+Branch deletion is conservative, and the guard now distinguishes two classes of branch:
 
-- an acceptance record is required;
-- the accepted target is protected;
-- a branch is deleted only if its tip is reachable from the accepted target.
+- **Task branches are freely cleanable** once the Collection is `COMPLETE`: each is deleted with the non-forcing `git branch -d`, only if its tip is reachable from the mergeable target, regardless of acceptance.
+- **The Collection integration branch is the only acceptance-gated branch.** It is deleted only when the Collection has an acceptance record **or** an explicit **discard** record — a live collection-scoped `decisions` row containing the marker `praector:collection-discarded`. Discard is intentionally a non-status durable record, never a new Collection status (adding a status would touch the terminal-state cores, status renderers, and acceptance/cleanup read paths for speculative benefit).
+- the accepted/merge target itself is always protected;
+- deletion is always merged-only and reachable-from-target; Praector never force-deletes a branch or deletes a remote branch.
 
-Before acceptance, `--force` can remove worktrees for a completed Collection, but does not make unaccepted branch deletion safe.
+Before acceptance, `--force` removes worktrees for a completed Collection but is a **worktree-only** bypass — it never makes collection-branch deletion eligible without acceptance or an explicit discard.
+
+## Pull-request plan/execute handshake
+
+Pull-request publication is split into a durable plan step and an execute step so delivery is auditable and pointer-free:
+
+- `praector collection pr COL-...` validates, builds the deterministic PR copy, and persists a `pr_plans` row pinning the Collection id, head SHA, base, remote, source branch, title, body, and draft flag — then prints the `plan_id`.
+- `praector collection pr deliver PLAN_ID --reason TEXT` re-validates against the Collection **named in the plan row**, consumes the plan exactly once (a guarded update under the store lock), pushes the pinned branch, and creates-or-updates the PR **FindForHead-first** so retries update rather than duplicate. It records a `COLLECTION_PR_DELIVERED` event carrying `plan_id`, head SHA, PR URL, and reason.
+- The single "review `PASS` on the same head SHA the plan attests" predicate is one named helper shared by both the plan and deliver paths, mechanically = acceptance validation (`ImplementationsMissingPassingReview` empty) AND a live git comparison of the stored `head_sha` to the integration branch's current commit. The stored plan's `gate_verdicts` column is informational; the authoritative gate is the live re-validation at delivery.
+- Delivery is push + create/update only: it never merges and never deletes a remote branch, and the `PullRequestProvider` interface is unchanged.
 
 ## Inspecting Git state
 

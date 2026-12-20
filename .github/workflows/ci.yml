@@ -86,6 +86,7 @@ jobs:
           "$bin" --version
           "$bin" --help >/dev/null
           "$bin" collection pr --help >/dev/null
+          "$bin" collection pr deliver --help >/dev/null
           "$bin" task request --help >/dev/null
           "$bin" profile list >/dev/null
           "$bin" profile show implement >/dev/null

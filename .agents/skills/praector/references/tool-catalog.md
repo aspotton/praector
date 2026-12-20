@@ -18,9 +18,10 @@ Privileged tools are advertised only when `[mcp] privileged = true` or `PRAECTOR
 - `praector_collection_show({collection})` — full Collection JSON: Tasks, policy, critic freshness, revisions, PR/acceptance history.
 - `praector_collection_revise({collection, reason})` — queues mandatory repair for a `COMPLETE`, unaccepted Collection; creates a revision and coordinator.
 - `praector_collection_diff({collection, target?, stat?})` — Git diff against the Project base branch or explicit target.
-- `praector_collection_pr({collection, base?, title?, remote?, draft?})` — **privileged, plan-only**. Validates and returns deterministic PR plan/copy; does not push or create/update a remote PR.
+- `praector_collection_pr({collection, base?, title?, remote?, draft?})` — **privileged, plan-only**. Validates and returns deterministic PR plan/copy and **persists a durable `pr_plans` row, returning its `plan_id`**; does not push or create/update a remote PR.
+- `praector_collection_pr_deliver({plan_id, reason?})` — **privileged, real push/PR**. Consumes the saved plan exactly once, re-validates (collection COMPLETE + independent review PASS on the plan head SHA), pushes the plan-pinned branch, and creates/reuses the PR. Never merges and never deletes a remote branch; every pointer comes from the stored plan, not the caller.
 - `praector_collection_accept({collection, target?})` — **privileged, plan-only**. Validates and returns fast-forward/already-contained/diverged acceptance plan; does not merge or record acceptance.
-- `praector_collection_cleanup({collection, delete_branches?, force?})` — **privileged, real destructive write**. Removes managed worktrees; optionally deletes safe accepted branches. `force` permits pre-acceptance worktree cleanup.
+- `praector_collection_cleanup({collection, delete_branches?, force?})` — **privileged, real destructive write**. Removes managed worktrees; collection branches deleted only when accepted or explicitly discarded, task branches freely cleanable. `force` permits pre-acceptance worktree cleanup only (never collection-branch deletion).
 
 ## Project and profile tools
 
@@ -89,8 +90,8 @@ Resources expose namespaces/launch-only help and JSON listings:
 
 - A successful queue-write confirms durable creation, not completion.
 - A tool-domain failure is returned as an MCP tool error; do not treat client transport success as domain success without reading the result.
-- `collection pr` and `collection accept` are deliberately weaker than their CLI counterparts: MCP returns plans, while the CLI can push/merge/record.
-- `collection cleanup` and `init` are deliberately real writes, so authorization must be checked immediately before calling them.
+- `collection pr` and `collection accept` are plan-only on both surfaces; the push/PR side effect is a separate, explicit verb — the `collection pr deliver` / `praector_collection_pr_deliver` tool (or the CLI `collection pr deliver PLAN_ID`) — and `collection accept` on the CLI can fast-forward/record. Delivery re-validates against the collection named in the plan row, so a stored plan's gate verdicts are informational only.
+- `collection pr deliver`, `collection cleanup`, and `init` are deliberately real writes, so authorization must be checked immediately before calling them.
 
 ## Server-initiated event stream
 
