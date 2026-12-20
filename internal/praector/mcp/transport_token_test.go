@@ -254,6 +254,33 @@ func TestTokenAbsentIsByteIdentical(t *testing.T) {
 	}
 }
 
+// TestHealthUngatedAndInfoFree pins the /health disposition: it is a separate mux
+// path OUTSIDE the serveStreamable gate, so even on a token-gated server it answers
+// WITHOUT an Authorization header and is strictly info-free (only the literal "ok",
+// no tool/endpoint/version disclosure), so no info-bearing route bypasses the gate.
+func TestHealthUngatedAndInfoFree(t *testing.T) {
+	srv, _ := tokenServer(secretToken)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/health must answer 200 ungated, got %d", resp.StatusCode)
+	}
+	body := strings.TrimSpace(string(b))
+	if body != "ok" {
+		t.Fatalf("/health must be strictly info-free (only \"ok\"), got %q", body)
+	}
+	// And it must NOT require a token (no 401).
+	if resp.StatusCode == http.StatusUnauthorized {
+		t.Fatal("/health must not be token-gated")
+	}
+}
+
 // TestBearerTokenExtraction pins the header parser directly: Bearer scheme match is
 // case-insensitive, the remainder (trimmed) is the token, and absent / non-Bearer /
 // bare-scheme / wrong-scheme headers yield the empty string.
