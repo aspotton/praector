@@ -319,10 +319,12 @@ func TestNewLoopbackServerRefusesNonLoopback(t *testing.T) {
 }
 
 // TestNewLoopbackServerAllowsNonLoopbackOnlyWithFlag proves the allow_external
-// opt-in is the sole gate on a non-loopback bind: the flag-off path keeps refusing
-// (and names the opt-in in the error), while flag-on accepts a non-loopback addr.
-// It also pins the derived per-server foreign flag: true only for a flag-on +
-// non-loopback bind, false for a flag-on + loopback bind.
+// opt-in plus a bearer token are the gates on a non-loopback bind: the flag-off path
+// keeps refusing (and names the opt-in in the error); flag-on + non-loopback with NO
+// token now ALSO refuses (the breaking token floor) naming PRAECTOR_MCP_TOKEN; and
+// flag-on + non-loopback + token is accepted. It also pins the derived per-server
+// foreign flag: true only for a flag-on + non-loopback bind, false for a flag-on +
+// loopback bind.
 func TestNewLoopbackServerAllowsNonLoopbackOnlyWithFlag(t *testing.T) {
 	// Flag off: refusal text must name the opt-in so an operator knows how to enable it.
 	_, err := NewLoopbackServer("0.0.0.0:9999", newTestServer())
@@ -333,18 +335,29 @@ func TestNewLoopbackServerAllowsNonLoopbackOnlyWithFlag(t *testing.T) {
 		t.Fatalf("refusal error must name the opt-in, got: %v", err)
 	}
 
-	// Flag on + non-loopback addr: accepted, and the derived foreign flag is true.
+	// Flag on + non-loopback addr but NO token: refused by the token floor, and the
+	// refusal names PRAECTOR_MCP_TOKEN so the operator can satisfy it.
+	noTok := newTestServer()
+	noTok.AllowNonLoopback = true
+	if _, err := NewLoopbackServer("0.0.0.0:9999", noTok); err == nil {
+		t.Fatal("flag-on non-loopback bind without a token must be refused")
+	} else if !strings.Contains(err.Error(), "PRAECTOR_MCP_TOKEN") {
+		t.Fatalf("token-floor refusal must name PRAECTOR_MCP_TOKEN, got: %v", err)
+	}
+
+	// Flag on + non-loopback addr + token: accepted, and the derived foreign flag is true.
 	srv := newTestServer()
 	srv.AllowNonLoopback = true
+	srv.Token = "shared-token"
 	if _, err := NewLoopbackServer("0.0.0.0:9999", srv); err != nil {
-		t.Fatalf("flag-on non-loopback bind must be accepted: %v", err)
+		t.Fatalf("flag-on + token non-loopback bind must be accepted: %v", err)
 	}
 	if !srv.foreign {
 		t.Fatal("derived foreign flag must be true for flag-on + non-loopback bind")
 	}
 
-	// Flag on + loopback addr: accepted, and the derived foreign flag stays false
-	// (byte-identical strict path).
+	// Flag on + loopback addr: accepted regardless of token (loopback is untouched),
+	// and the derived foreign flag stays false (byte-identical strict path).
 	lb := newTestServer()
 	lb.AllowNonLoopback = true
 	if _, err := NewLoopbackServer("127.0.0.1:0", lb); err != nil {

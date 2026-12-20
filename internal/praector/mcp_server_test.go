@@ -143,6 +143,71 @@ func TestMCPRoundTripOverLoopback(t *testing.T) {
 	}
 }
 
+// TestMCPTokenGatedRoundTripOverLoopback starts the real daemon MCP listener
+// (startMCPServer, no scheduler/process launch) with a bearer token configured on a
+// loopback bind and proves the token gate is wired through the whole stack
+// (LoadMCPServerConfig -> Server.Token -> serveStreamable): an unauthenticated POST
+// is 401 with a WWW-Authenticate: Bearer challenge, a valid header dispatches
+// tools/list, and the SSE GET is gated identically to 401 without the header.
+func TestMCPTokenGatedRoundTripOverLoopback(t *testing.T) {
+	s, cfg := newFakeStore(t)
+	svc := &Service{store: s, cfg: cfg}
+	t.Setenv("PRAECTOR_MCP", "127.0.0.1:0")
+	t.Setenv("PRAECTOR_MCP_TOKEN", "daemon-shared-secret")
+	srv, err := startMCPServer(svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.store.CloseEventSink() })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+	base := "http://" + ln.Addr().String() + mcpEndpoint()
+
+	post := func(auth string) (int, http.Header) {
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+		req, err := http.NewRequest(http.MethodPost, base, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode, resp.Header
+	}
+
+	if code, h := post(""); code != http.StatusUnauthorized || h.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("unauthenticated tools/list must be 401 + Bearer challenge, got %d challenge=%q", code, h.Get("WWW-Authenticate"))
+	}
+	if code, _ := post("Bearer daemon-shared-secret"); code != http.StatusOK {
+		t.Fatalf("valid token tools/list must dispatch, got %d", code)
+	}
+	// The SSE GET shares the same pre-dispatch gate: no token -> 401.
+	getReq, err := http.NewRequest(http.MethodGet, base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getReq.Header.Set("Accept", "text/event-stream")
+	getReq.Header.Set("MCP-Protocol-Version", "2025-06-18")
+	gresp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gresp.Body.Close()
+	if gresp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("SSE GET without a token must be 401, got %d", gresp.StatusCode)
+	}
+}
+
 // TestMCPPrivilegedConfigDefaultOff asserts the privileged-write surface is a
 // separate opt-in that stays OFF unless explicitly enabled via [mcp] privileged or
 // PRAECTOR_MCP_PRIVILEGED, independent of whether the listener is enabled.

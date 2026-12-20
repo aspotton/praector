@@ -92,6 +92,21 @@ type Server struct {
 	// stream. When nil the transport preserves the historical behavior and returns
 	// 405 for a GET (so POST-only deployments are byte-for-byte unchanged).
 	Streams StreamHandler
+	// Token is the optional shared static bearer token (the [mcp] token /
+	// PRAECTOR_MCP_TOKEN knob). When non-empty, serveStreamable rejects every
+	// request — tools/call, tools/list, resources, and the SSE GET alike — whose
+	// Authorization header does not carry `Bearer <Token>`, with HTTP 401 plus a
+	// `WWW-Authenticate: Bearer` challenge, BEFORE method dispatch or the
+	// protocol-version header gate. When empty the gate is inert and the request
+	// path is byte-identical to the pre-token behavior (loopback without a token
+	// is unchanged). It is read via the captured *Server pointer at request time,
+	// the same mechanism as foreign below. It is TRANSPORT AUTHENTICATION only —
+	// it verifies the caller presents the shared secret, and grants no bypass of
+	// the review/acceptance/privileged gates — and is never MCP OAuth 2.1
+	// conformance (no authorization server, PKCE, dynamic registration, or
+	// Protected Resource Metadata). A non-loopback bind with an empty Token is
+	// refused at construction by NewLoopbackServer rather than served open.
+	Token string
 	// AllowNonLoopback is the explicit operator opt-in (the [mcp] allow_external
 	// knob) permitting NewLoopbackServer to bind a non-loopback address. It is the
 	// INPUT knob; the actual foreign relaxation is derived once at construction as

@@ -233,6 +233,7 @@ type MCPServerConfig struct {
 	Addr          string
 	Privileged    bool
 	AllowExternal bool
+	Token         string
 }
 
 // LoadMCPServerConfig resolves the MCP listener settings from the global
@@ -252,6 +253,7 @@ func LoadMCPServerConfig(g GlobalConfig) MCPServerConfig {
 			cfg.Enabled = boolOr(m["enabled"], false)
 			cfg.Privileged = boolOr(m["privileged"], false)
 			cfg.AllowExternal = boolOr(m["allow_external"], false)
+			cfg.Token = strings.TrimSpace(m["token"])
 			if a := strings.TrimSpace(m["addr"]); a != "" {
 				cfg.Addr = a
 			}
@@ -300,6 +302,19 @@ func LoadMCPServerConfig(g GlobalConfig) MCPServerConfig {
 		case "0", "false", "off", "no":
 			cfg.AllowExternal = false
 		}
+	}
+	// PRAECTOR_MCP_TOKEN is a FOURTH, fully independent override that sets the
+	// shared static bearer token gating every MCP request when non-empty. Unlike
+	// the boolean knobs it is a plain string and takes the SAME precedence as the
+	// PRAECTOR_MCP addr override: when the env var is set to a non-empty (non-
+	// whitespace) value it WINS over the [mcp] token from the file; an empty or
+	// whitespace value is treated as "unset" and leaves the file-derived token
+	// untouched, so it never silently clears a configured token. It never starts
+	// the listener (enablement stays governed solely by `enabled` / PRAECTOR_MCP)
+	// and grants no bypass of the review/acceptance/privileged gates — it is
+	// transport authentication only. The value is never logged.
+	if v := strings.TrimSpace(os.Getenv("PRAECTOR_MCP_TOKEN")); v != "" {
+		cfg.Token = v
 	}
 	return cfg
 }
