@@ -93,6 +93,7 @@ var serviceOps = map[string]serviceOp{
 	"collection revise":     {name: "CollectionRevise", kind: opDomain, call: (*Service).CollectionRevise},
 	"collection diff":       {name: "CollectionDiff", kind: opDomain, call: (*Service).CollectionDiff},
 	"collection pr":         {name: "CollectionPRPlan", kind: opDomain, call: (*Service).CollectionPRPlan},
+	"collection pr deliver": {name: "CollectionPRDeliver", kind: opDomain, call: (*Service).CollectionPRDeliver},
 	"collection accept":     {name: "CollectionAccept", kind: opDomain, call: (*Service).CollectionAccept},
 	"collection cleanup":    {name: "CollectionCleanup", kind: opDomain, call: (*Service).CollectionCleanup},
 	"profile":               {name: "profile", kind: opGroup},
@@ -862,12 +863,15 @@ type CollectionPRPlanInput struct {
 	Remote       string // empty => existing PR remote, else auto-resolve
 	Draft        bool
 	RefreshCopy  bool
+	Persist      bool // persist a durable pr_plans row and return its plan_id (the plan step of the handshake); --dry-run leaves it false
 	ExistingSet  bool // unused placeholder retained for parity symmetry
 }
 
 // CollectionPRPlanOutput is the deterministic PR plan used by the adapter for
-// the dry-run display and for the subsequent provider delivery (push/create/
-// reuse). External PR provider calls and the branch push are adapter concerns.
+// the dry-run display and, when Persist is set, as the plan step of the
+// plan/deliver handshake: the op also records a durable pr_plans row whose id is
+// returned in PlanID for a later `collection pr deliver`. External PR provider
+// calls and the branch push are NOT this op's concern — they are CollectionPRDeliver's.
 type CollectionPRPlanOutput struct {
 	Collection Row
 	Tasks      Rows
@@ -878,13 +882,16 @@ type CollectionPRPlanOutput struct {
 	Remote     string
 	Title      string
 	Body       string
-	Repository Row // nil until provider resolves it (adapter fills)
+	PlanID     string // durable pr_plans id when Persist; empty for a dry-run preview
+	Repository Row    // nil until provider resolves it (adapter fills)
 	Resolved   bool
 }
 
 // CollectionPRPlan validates acceptance, resolves base/remote/title, builds the
 // PR body, and surfaces any pre-delivery refusal. It performs no network call
-// and no process launch; the adapter performs push/provider delivery.
+// and no process launch; the adapter performs push/provider delivery. When
+// Persist is set it also records the plan durably so delivery can be driven from
+// the stored row with zero caller-supplied pointers.
 func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput) (CollectionPRPlanOutput, error) {
 	c, e := s.store.GetCollection(in.CollectionID)
 	if e != nil {
@@ -943,10 +950,212 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 		title = DefaultPullRequestTitle(c, tasks)
 	}
 	body := BuildPullRequestBody(c, tasks, S(plan, "source_commit"))
+	planID := ""
+	if in.Persist {
+		// gate_verdicts is an informational snapshot only (DEC-b3761f3902); the
+		// authoritative gate is the live re-validation at delivery.
+		gv := Row{"collection_status": S(c, "status"), "head_sha": S(plan, "source_commit")}
+		if pass, missing, headMatches, ev := s.reviewPassOnHeadSHA(w, project, c, S(plan, "source_commit")); ev == nil {
+			gv["review_pass"] = pass
+			gv["head_matches"] = headMatches
+			gv["implementations_missing_passing_review"] = missing
+		}
+		rec, pe := s.store.RecordPRPlan(PRPlanRecord{
+			ProjectID: S(project, "id"), CollectionID: S(c, "id"), HeadSHA: S(plan, "source_commit"),
+			Base: base, Remote: remote, SourceBranch: S(plan, "source_branch"),
+			Title: title, Body: body, Draft: in.Draft, GateVerdicts: JSONDumps(gv),
+		})
+		if pe != nil {
+			return CollectionPRPlanOutput{}, pe
+		}
+		if rec != nil {
+			planID = S(rec, "id")
+		}
+	}
 	return CollectionPRPlanOutput{
 		Collection: c, Tasks: tasks, Project: project, Plan: plan, Existing: existing,
-		Base: base, Remote: remote, Title: title, Body: body,
+		Base: base, Remote: remote, Title: title, Body: body, PlanID: planID,
 	}, nil
+}
+
+// CollectionPRDeliverInput is the input for `praector collection pr deliver
+// PLAN_ID --reason TEXT`. It carries ONLY a plan id plus a free-text reason: every
+// delivery pointer (base, remote, source branch, ref range, collection id) is read
+// from the stored pr_plans row, never from a caller-supplied argument.
+type CollectionPRDeliverInput struct {
+	PlanID string
+	Reason string
+	Open   bool // optional: open the PR in the browser after delivery (adapter nicety)
+}
+
+// CollectionPRDeliverOutput is the delivered pull request plus the provenance the
+// delivery was pinned to (from the stored plan row).
+type CollectionPRDeliverOutput struct {
+	Plan         Row
+	Collection   Row
+	Project      Row
+	URL          string
+	Number       int
+	State        string
+	IsDraft      bool
+	HeadSHA      string
+	SourceBranch string
+	Base         string
+	Remote       string
+	Created      bool // true when a new PR was created, false when an existing one was updated
+}
+
+// newPRProvider is the delivery seam that produces the external PR provider. It
+// defaults to the GitHub CLI provider; delivery tests replace it with a fake so the
+// FindForHead-before-Create call order and the exactly-once consume are observable
+// deterministically. External provider process launching lives behind the same
+// privileged-delivery carve-out as `collection cleanup`'s real git writes.
+var newPRProvider = func(repo string) (PullRequestProvider, error) { return NewGitHubCLIProvider(repo) }
+
+// prPushBranch pushes sourceBranch to remote with --set-upstream, mirroring the
+// existing collection-pr push. It is a seam so delivery tests can record the push
+// target without contacting a real remote.
+var prPushBranch = func(ctx context.Context, repo, remote, branch string) error {
+	git, e := RequireBinary("git")
+	if e != nil {
+		return e
+	}
+	_, e = Run(ctx, []string{git, "-C", repo, "push", "--set-upstream", remote, branch + ":" + branch}, "", nil, "", true)
+	return e
+}
+
+// reviewPassOnHeadSHA is the SINGLE named predicate for "independent implementation
+// review PASS on the same head SHA the plan attests" (DEC-48609e734f / DEC-7a30c52035),
+// reused by BOTH the PR-plan and PR-deliver paths so the two cannot compute "same
+// head" differently and a delivery can never pass on a head the review never saw.
+// Mechanically it re-runs the acceptance validation (ImplementationsMissingPassingReview
+// empty) AND git-compares the attested head SHA to the collection integration branch's
+// CURRENT commit. There is no per-review commit column; the only durable per-integration
+// anchor is the TASK_INTEGRATED head, so the live git comparison is the floor.
+func (s *Service) reviewPassOnHeadSHA(w *GitWorkspace, project, collection Row, headSHA string) (pass bool, missing []string, headMatches bool, err error) {
+	missing, err = s.store.ImplementationsMissingPassingReview(S(collection, "id"))
+	if err != nil {
+		return
+	}
+	current, err := w.RefCommit(project, S(collection, "integration_branch"))
+	if err != nil {
+		return
+	}
+	headMatches = current != "" && headSHA != "" && current == headSHA
+	pass = len(missing) == 0 && headMatches
+	return
+}
+
+// CollectionPRDeliver consumes a plan exactly once and delivers the pull request
+// it pinned. It accepts ONLY a plan id plus a free-text reason and derives base,
+// remote, source branch, ref range and the collection id entirely from the stored
+// pr_plans row (zero caller-supplied pointers). It re-validates against the
+// collection NAMED IN THE PLAN ROW (never an ambient current collection), consumes
+// the plan via a single guarded UPDATE, pushes the plan-pinned branch to the
+// plan-pinned remote, creates-or-updates the PR through the existing provider with
+// FindForHead first (so retries update instead of duplicating), and records a
+// durable event carrying plan_id + head SHA + PR URL + reason. It never merges and
+// never deletes a remote branch.
+func (s *Service) CollectionPRDeliver(ctx context.Context, in CollectionPRDeliverInput) (CollectionPRDeliverOutput, error) {
+	plan, e := s.store.GetPRPlan(in.PlanID)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	if plan == nil {
+		return CollectionPRDeliverOutput{}, fmt.Errorf("No such PR plan: %s", in.PlanID)
+	}
+	cid, pid := S(plan, "collection_id"), S(plan, "project_id")
+	headSHA, base, remote, sourceBranch := S(plan, "head_sha"), S(plan, "base"), S(plan, "remote"), S(plan, "source_branch")
+	title, body, draft := S(plan, "title"), S(plan, "body"), B(plan, "is_draft")
+	// (i) the collection NAMED IN THE PLAN ROW must be COMPLETE.
+	c, e := s.store.GetCollection(cid)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	if S(c, "status") != "COMPLETE" {
+		return CollectionPRDeliverOutput{}, fmt.Errorf("PR delivery requires collection %s to be COMPLETE (it is %s)", cid, S(c, "status"))
+	}
+	project, e := s.store.GetProject(pid)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	w, e := NewGitWorkspace(s.store, s.cfg)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	// (ii) independent implementation review PASS on the same head SHA the plan
+	// attests — the single named predicate shared with the plan path.
+	pass, missing, headMatches, e := s.reviewPassOnHeadSHA(w, project, c, headSHA)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	if !headMatches {
+		return CollectionPRDeliverOutput{}, fmt.Errorf("PR plan %s attests head %s but collection branch %s no longer resolves to it; re-plan before delivering", in.PlanID, shortSHA(headSHA), sourceBranch)
+	}
+	if !pass {
+		return CollectionPRDeliverOutput{}, fmt.Errorf("PR plan %s rejected: implementation(s) %v lack a completed independent PASS review", in.PlanID, missing)
+	}
+	// Resolve the provider and do the READ-ONLY lookups before consuming the plan, so
+	// a missing gh binary, a remote-resolution failure, or an already-accepted
+	// collection cannot burn the one-shot plan token.
+	repo, _ := filepath.Abs(S(project, "root_path"))
+	provider, e := newPRProvider(repo)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	repository, e := provider.Repository()
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	existing, e := provider.FindForHead(sourceBranch)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	if existing == nil {
+		// Creating a brand-new PR for a collection that was already directly accepted
+		// is redundant work; a found-existing PR is updated instead and is allowed.
+		if acc, _ := s.store.GetCollectionAcceptance(cid, ""); acc != nil {
+			return CollectionPRDeliverOutput{}, fmt.Errorf("Collection %s has already been accepted directly; refusing to create a redundant PR.", cid)
+		}
+	}
+	// (iii) consume the plan atomically (guarded UPDATE inside the store lock).
+	// Consume BEFORE any side effect so a raced second deliver is stopped by the
+	// consume, not by the provider; a zero-effect consume means already consumed.
+	consumed, e := s.store.ConsumePRPlan(in.PlanID)
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	if !consumed {
+		return CollectionPRDeliverOutput{}, fmt.Errorf("PR plan %s is already consumed; create a fresh plan to deliver again", in.PlanID)
+	}
+	// push the plan-pinned branch to the plan-pinned remote via the existing push path.
+	if e := prPushBranch(ctx, repo, remote, sourceBranch); e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	// provider delivery: FindForHead already ran (above), so an existing PR is
+	// updated, not duplicated.
+	created := false
+	var pr *PullRequest
+	if existing == nil {
+		pr, e = provider.Create(base, sourceBranch, title, body, draft)
+		created = true
+	} else {
+		pr, e = provider.UpdateBody(existing.Number, body)
+	}
+	if e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	// record the durable PR (existing provider-record path) AND the required audit
+	// event carrying plan_id + head + url + reason (RecordCollectionPullRequest
+	// alone emits COLLECTION_PR_RECORDED/UPDATED without plan_id/reason).
+	if _, e = s.store.RecordCollectionPullRequest(PRRecord{ProjectID: pid, CollectionID: cid, Provider: "github", RemoteName: remote, Repository: repository["name"], Number: pr.Number, URL: pr.URL, State: pr.State, IsDraft: pr.IsDraft, BaseBranch: pr.BaseBranch, HeadBranch: pr.HeadBranch, SourceCommit: headSHA, Title: pr.Title, Actor: acceptActor(project)}); e != nil {
+		return CollectionPRDeliverOutput{}, e
+	}
+	_ = s.store.Event(pid, cid, "", "", "COLLECTION_PR_DELIVERED", Row{"plan_id": in.PlanID, "head_sha": headSHA, "url": pr.URL, "reason": in.Reason, "created": created, "pr_number": pr.Number, "base": base, "source_branch": sourceBranch, "remote": remote})
+	if in.Open {
+		_ = provider.Open(pr.Number)
+	}
+	return CollectionPRDeliverOutput{Plan: plan, Collection: c, Project: project, URL: pr.URL, Number: pr.Number, State: pr.State, IsDraft: pr.IsDraft, HeadSHA: headSHA, SourceBranch: sourceBranch, Base: base, Remote: remote, Created: created}, nil
 }
 
 // CollectionAcceptInput is the input for `praector collection accept COL-ID`.

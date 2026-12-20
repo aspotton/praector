@@ -3398,3 +3398,106 @@ func (s *Store) RecordCollectionPullRequest(x PRRecord) (Row, error) {
 	_ = s.Event(x.ProjectID, x.CollectionID, "", "", event, Row{"provider": x.Provider, "remote_name": x.RemoteName, "repository": nullable(x.Repository), "pr_number": x.Number, "url": x.URL, "state": x.State, "is_draft": x.IsDraft, "base_branch": x.BaseBranch, "head_branch": x.HeadBranch, "source_commit": x.SourceCommit, "title": x.Title, "actor": nullable(x.Actor)})
 	return s.GetCollectionPullRequest(x.CollectionID, x.Provider)
 }
+
+// ---------------------------------------------------------------------------
+// PR-plan handshake persistence (plan/execute). A `collection pr` plan pins the
+// ENTIRE delivery pointer set here; `collection pr deliver` consumes it exactly
+// once with a guarded UPDATE. There are no caller-supplied pointers at delivery.
+// ---------------------------------------------------------------------------
+
+// PRPlanRecord is the durable pointer set a PR plan pins so delivery can run with
+// zero caller-supplied pointers (part B). GateVerdicts is an informational
+// snapshot only — the authoritative gate is the live re-validation at delivery
+// (DEC-b3761f3902 / DEC-b2e538875d) — not the decision source.
+type PRPlanRecord struct {
+	ProjectID, CollectionID, HeadSHA, Base, Remote, SourceBranch, Title, Body, GateVerdicts string
+	Draft                                                                                   bool
+}
+
+// RecordPRPlan inserts a fresh, unconsumed pr_plans row and returns it. Every plan
+// step creates a NEW row (plans are append-only; a consumed one is never reused).
+func (s *Store) RecordPRPlan(x PRPlanRecord) (Row, error) {
+	id := MakeID("PRP")
+	now := UTCNow()
+	q := fmt.Sprintf("INSERT INTO pr_plans (id,project_id,collection_id,head_sha,base,remote,source_branch,title,body,is_draft,gate_verdicts,created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", SQLLiteral(id), SQLLiteral(x.ProjectID), SQLLiteral(x.CollectionID), SQLLiteral(x.HeadSHA), SQLLiteral(x.Base), SQLLiteral(x.Remote), SQLLiteral(x.SourceBranch), SQLLiteral(x.Title), SQLLiteral(x.Body), SQLLiteral(x.Draft), nullString(x.GateVerdicts), SQLLiteral(now))
+	if err := s.Mutate(q, fmt.Sprintf("pr plan %s: %s -> %s", id, x.CollectionID, x.Base)); err != nil {
+		return nil, err
+	}
+	return s.GetPRPlan(id)
+}
+
+// GetPRPlan loads a plan row by id (nil row when absent).
+func (s *Store) GetPRPlan(id string) (Row, error) {
+	if id == "" {
+		return nil, nil
+	}
+	r, err := s.Query("SELECT * FROM pr_plans WHERE id=" + SQLLiteral(id) + " LIMIT 1")
+	if err != nil || len(r) == 0 {
+		return nil, err
+	}
+	return r[0], nil
+}
+
+// ConsumePRPlan marks a plan consumed exactly once and reports whether THIS call
+// won. The decision and the write run inside one Store.withLock critical section
+// (the store serializes on a single global file lock, so no other Praector process
+// interleaves between the read and the write), and the write itself is a guarded
+// UPDATE (WHERE consumed_at IS NULL) rather than an unguarded read-modify-write:
+// the post-UPDATE re-read is the sole authority for the win, so a
+// SELECT-then-UPDATE regression cannot surface as a double-consume (DEC-…/directive 9).
+func (s *Store) ConsumePRPlan(id string) (bool, error) {
+	consumed := false
+	err := s.withLock(func() error {
+		ex, e := s.queryLocked("SELECT consumed_at FROM pr_plans WHERE id=" + SQLLiteral(id) + " LIMIT 1")
+		if e != nil {
+			return e
+		}
+		if len(ex) == 0 {
+			return fmt.Errorf("no such PR plan: %s", id)
+		}
+		if S(ex[0], "consumed_at") != "" {
+			return nil // already consumed: consumed stays false, no write
+		}
+		if e := s.mutateLocked("UPDATE pr_plans SET consumed_at=" + SQLLiteral(UTCNow()) + " WHERE id=" + SQLLiteral(id) + " AND consumed_at IS NULL"); e != nil {
+			return e
+		}
+		// The guarded UPDATE is authoritative: only a re-read showing consumed_at
+		// set means this call transitioned the row from unconsumed to consumed.
+		after, e := s.queryLocked("SELECT consumed_at FROM pr_plans WHERE id=" + SQLLiteral(id) + " LIMIT 1")
+		if e != nil {
+			return e
+		}
+		if len(after) > 0 && S(after[0], "consumed_at") != "" {
+			consumed = true
+		}
+		return s.semanticCommitLocked("pr plan " + id + ": consume")
+	})
+	return consumed, err
+}
+
+// collectionDiscardToken is the canonical durable marker an operator records to
+// explicitly discard a completed-but-unaccepted collection so its collection
+// branch becomes cleanup-eligible WITHOUT an acceptance (part C). It is a NON-STATUS
+// durable record — a decisions row scoped to the collection — per DEC-de2c6ba1ce /
+// DEC-e3903ffe37, deliberately NOT a new collection status. The cleanup guard
+// treats it as an acceptance-equivalent ONLY for collection-branch deletion, never
+// for any other gate (acceptance, delivery, delivery re-validation).
+const collectionDiscardToken = "praector:collection-discarded"
+
+// CollectionExplicitlyDiscarded reports whether the collection carries a live
+// (non-superseded), collection-scoped decision recording the discard marker.
+func (s *Store) CollectionExplicitlyDiscarded(cid string) (bool, error) {
+	if cid == "" {
+		return false, nil
+	}
+	rows, err := s.Query("SELECT statement FROM decisions WHERE collection_id=" + SQLLiteral(cid) + " AND superseded_by IS NULL")
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rows {
+		if strings.Contains(S(r, "statement"), collectionDiscardToken) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

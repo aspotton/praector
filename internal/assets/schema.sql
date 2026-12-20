@@ -184,3 +184,29 @@ CREATE TABLE IF NOT EXISTS collection_pull_requests (
   INDEX idx_collection_prs_project (project_id, created_at),
   INDEX idx_collection_prs_collection (collection_id, created_at)
 );
+
+-- pr_plans is the durable half of the PR plan/execute handshake: `collection pr`
+-- (the plan step) INSERTs one row pinning every delivery pointer (head SHA, base,
+-- remote, source branch, title/body, draft) plus an informational gate_verdicts
+-- snapshot and a NULL consumed_at; `collection pr deliver` consumes it exactly once
+-- via a guarded UPDATE (consumed_at IS NULL -> timestamp). It is created with
+-- CREATE TABLE IF NOT EXISTS only, which is the entire migration surface because
+-- Bootstrap re-applies schema.sql on every store open (there is no schema_version
+-- or migrations table and none may be introduced).
+CREATE TABLE IF NOT EXISTS pr_plans (
+  id VARCHAR(32) PRIMARY KEY,
+  project_id VARCHAR(32) NOT NULL,
+  collection_id VARCHAR(32) NOT NULL,
+  head_sha VARCHAR(128) NOT NULL,
+  base VARCHAR(512) NOT NULL,
+  remote VARCHAR(255) NOT NULL,
+  source_branch VARCHAR(512) NOT NULL,
+  title VARCHAR(1024) NOT NULL,
+  body LONGTEXT NOT NULL,
+  is_draft BOOLEAN NOT NULL DEFAULT 0,
+  gate_verdicts LONGTEXT,
+  created_at DATETIME(6) NOT NULL,
+  consumed_at DATETIME(6),
+  INDEX idx_pr_plans_collection (collection_id, created_at),
+  INDEX idx_pr_plans_project (project_id, created_at)
+);

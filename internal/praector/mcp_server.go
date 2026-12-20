@@ -256,11 +256,33 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 			if err := bindArgs(raw, &a); err != nil {
 				return "", err
 			}
-			out, e := s.CollectionPRPlan(context.Background(), CollectionPRPlanInput{CollectionID: a.Collection, Base: a.Base, Title: a.Title, Remote: a.Remote, Draft: a.Draft})
+			out, e := s.CollectionPRPlan(context.Background(), CollectionPRPlanInput{CollectionID: a.Collection, Base: a.Base, Title: a.Title, Remote: a.Remote, Draft: a.Draft, Persist: true})
 			if e != nil {
 				return "", e
 			}
+			// Persisting the plan makes the returned plan_id the token for the
+			// privileged collection_pr_deliver tool; the plan copy itself is unchanged.
+			if out.PlanID != "" {
+				return fmt.Sprintf("PR plan for %s: %s -> %s (remote %s)\nplan_id=%s\n\n%s", S(out.Collection, "id"), out.Title, out.Base, out.Remote, out.PlanID, out.Body), nil
+			}
 			return fmt.Sprintf("PR plan for %s: %s -> %s (remote %s)\n\n%s", S(out.Collection, "id"), out.Title, out.Base, out.Remote, out.Body), nil
+		}},
+	"collection pr deliver": {toolName: "praector_collection_pr_deliver", privileged: true, desc: "Execute a saved PR plan by plan_id: re-validate (collection COMPLETE + independent review PASS on the plan head), consume it once, push the plan-pinned branch, and create/reuse the PR. No merge, no remote branch deletion.",
+		schema: objectSchema(map[string]any{"plan_id": stringProp, "reason": stringProp, "open": boolProp}, "plan_id"),
+		call: func(s *Service, raw json.RawMessage) (string, error) {
+			var a struct{ PlanID, Reason string }
+			if err := bindArgs(raw, &a); err != nil {
+				return "", err
+			}
+			out, e := s.CollectionPRDeliver(context.Background(), CollectionPRDeliverInput{PlanID: a.PlanID, Reason: a.Reason})
+			if e != nil {
+				return "", e
+			}
+			verb := "updated"
+			if out.Created {
+				verb = "created"
+			}
+			return fmt.Sprintf("PR #%d %s for %s @ %s\n%s", out.Number, verb, S(out.Collection, "id"), shortSHA(out.HeadSHA), out.URL), nil
 		}},
 	"collection accept": {toolName: "praector_collection_accept", privileged: true, desc: "Validate acceptance and build the acceptance plan for a reviewed collection. Performs NO merge; actual acceptance stays operator-side.",
 		schema: objectSchema(map[string]any{"collection": stringProp, "target": stringProp}, "collection"),

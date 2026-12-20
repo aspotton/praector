@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1288,6 +1287,9 @@ func printPRPlan(c Row, plan Row, base, remote, title, body string, draft bool, 
 	fmt.Println(strings.TrimRight(body, "\n"))
 }
 func cmdCollectionPR(args []string) int {
+	if len(args) > 0 && args[0] == "deliver" {
+		return cmdCollectionPRDeliver(args[1:])
+	}
 	p, e := parseArgs(args, map[string]bool{"draft": false, "title": true, "base": true, "remote": true, "dry-run": false, "refresh-copy": false, "open": false})
 	if e != nil {
 		return fail(e)
@@ -1300,14 +1302,18 @@ func cmdCollectionPR(args []string) int {
 		return fail(e)
 	}
 	store := svc.store
-	planOut, e := svc.CollectionPRPlan(context.Background(), CollectionPRPlanInput{CollectionID: p.Pos[0], Base: p.str("base"), Title: p.str("title"), Remote: p.str("remote"), Draft: p.bool("draft")})
+	dryRun := p.bool("dry-run")
+	// `collection pr` is the PLAN step of the plan/execute handshake: it validates
+	// and builds the deterministic PR copy, and (unless --dry-run) persists a durable
+	// pr_plans row for `collection pr deliver` to consume. The push/create execution
+	// is CollectionPRDeliver's, not this command's.
+	planOut, e := svc.CollectionPRPlan(context.Background(), CollectionPRPlanInput{CollectionID: p.Pos[0], Base: p.str("base"), Title: p.str("title"), Remote: p.str("remote"), Draft: p.bool("draft"), Persist: !dryRun})
 	if e != nil {
 		return fail(e)
 	}
-	c, project, existing, plan := planOut.Collection, planOut.Project, planOut.Existing, planOut.Plan
+	c, existing, plan := planOut.Collection, planOut.Existing, planOut.Plan
 	base, remote, title, body := planOut.Base, planOut.Remote, planOut.Title, planOut.Body
-	repo, _ := filepath.Abs(S(project, "root_path"))
-	if p.bool("dry-run") {
+	if dryRun {
 		acc, _ := store.GetCollectionAcceptance(S(c, "id"), "")
 		if existing == nil && (acc != nil || B(plan, "already_contained")) {
 			return fail(fmt.Errorf("Collection branch %s is already contained in %s; there is no new candidate diff from which to create a PR.", S(plan, "source_branch"), base))
@@ -1316,101 +1322,42 @@ func cmdCollectionPR(args []string) int {
 		fmt.Println("Dry run: no branch was pushed and no pull request was created or changed.")
 		return 0
 	}
-	provider, e := NewGitHubCLIProvider(repo)
+	printPRPlan(c, plan, base, remote, title, body, p.bool("draft"), existing)
+	if planOut.PlanID != "" {
+		fmt.Printf("Plan saved: %s\nDeliver it with: praector collection pr deliver %s --reason \"...\"\n", planOut.PlanID, planOut.PlanID)
+	}
+	return 0
+}
+
+// cmdCollectionPRDeliver is the EXECUTE half of the plan/execute handshake. It
+// takes ONLY a plan id (plus a free-text reason) and drives the push/PR
+// creation/update durably through Service.CollectionPRDeliver, which re-validates
+// and derives every pointer from the stored plan row.
+func cmdCollectionPRDeliver(args []string) int {
+	p, e := parseArgs(args, map[string]bool{"reason": true, "open": false})
 	if e != nil {
 		return fail(e)
 	}
-	repository, e := provider.Repository()
+	if len(p.Pos) != 1 {
+		return fail(fmt.Errorf("usage: praector collection pr deliver PLAN_ID [--reason TEXT] [--open]"))
+	}
+	svc, e := newService()
 	if e != nil {
 		return fail(e)
 	}
-	actor := acceptActor(project)
-	var remotePR *PullRequest
-	if existing != nil {
-		remotePR, e = provider.View(I(existing, "pr_number"))
-		if e != nil {
-			return fail(e)
-		}
-		if remotePR.HeadBranch != S(plan, "source_branch") {
-			return fail(fmt.Errorf("Recorded PR #%d uses head %s, not collection branch %s", remotePR.Number, remotePR.HeadBranch, S(plan, "source_branch")))
-		}
-		if remotePR.BaseBranch != base {
-			return fail(fmt.Errorf("Recorded PR #%d targets %s, not %s. Rerun with --base %s to use the existing PR.", remotePR.Number, remotePR.BaseBranch, base, remotePR.BaseBranch))
-		}
-		if p.str("title") != "" && p.str("title") != remotePR.Title {
-			return fail(fmt.Errorf("--title is creation-only for an existing PR; edit the PR in GitHub or omit --title."))
-		}
-		if p.bool("draft") && !remotePR.IsDraft {
-			return fail(fmt.Errorf("--draft is creation-only and the existing PR is already ready for review."))
-		}
-	} else {
-		remotePR, e = provider.FindForHead(S(plan, "source_branch"))
-		if e != nil {
-			return fail(e)
-		}
-		if remotePR != nil && remotePR.BaseBranch != base {
-			return fail(fmt.Errorf("Existing GitHub PR #%d for %s targets %s, not %s. Rerun with --base %s to adopt it.", remotePR.Number, S(plan, "source_branch"), remotePR.BaseBranch, base, remotePR.BaseBranch))
-		}
-	}
-	recordPR := func(pr *PullRequest) (Row, error) {
-		return store.RecordCollectionPullRequest(PRRecord{ProjectID: S(project, "id"), CollectionID: S(c, "id"), Provider: "github", RemoteName: remote, Repository: repository["name"], Number: pr.Number, URL: pr.URL, State: pr.State, IsDraft: pr.IsDraft, BaseBranch: pr.BaseBranch, HeadBranch: pr.HeadBranch, SourceCommit: S(plan, "source_commit"), Title: pr.Title, Actor: actor})
-	}
-	if remotePR != nil && remotePR.State != "OPEN" {
-		if existing != nil && S(existing, "source_commit") != S(plan, "source_commit") {
-			return fail(fmt.Errorf("Existing PR #%d is %s but the collection branch has changed from %s to %s. Create a new collection for follow-up work rather than reusing a closed/merged PR.", remotePR.Number, remotePR.State, shortSHA(S(existing, "source_commit")), shortSHA(S(plan, "source_commit"))))
-		}
-		rec, e := recordPR(remotePR)
-		if e != nil {
-			return fail(e)
-		}
-		fmt.Printf("PR already exists: #%s [%s]\n%s\n", S(rec, "pr_number"), S(rec, "state"), S(rec, "url"))
-		if p.bool("open") {
-			_ = provider.Open(I(rec, "pr_number"))
-		}
-		return 0
-	}
-	if remotePR == nil {
-		acc, _ := store.GetCollectionAcceptance(S(c, "id"), "")
-		if acc != nil {
-			return fail(fmt.Errorf("Collection has already been accepted directly; refusing to create a redundant PR."))
-		}
-		if B(plan, "already_contained") {
-			return fail(fmt.Errorf("Collection branch %s is already contained in %s; GitHub would have no new diff to review.", S(plan, "source_branch"), base))
-		}
-	}
-	git, _ := RequireBinary("git")
-	_, e = Run(context.Background(), []string{git, "-C", repo, "push", "--set-upstream", remote, S(plan, "source_branch") + ":" + S(plan, "source_branch")}, "", nil, "", true)
+	out, e := svc.CollectionPRDeliver(context.Background(), CollectionPRDeliverInput{PlanID: p.Pos[0], Reason: p.str("reason"), Open: p.bool("open")})
 	if e != nil {
 		return fail(e)
 	}
-	created := false
-	if remotePR == nil {
-		remotePR, e = provider.Create(base, S(plan, "source_branch"), title, body, p.bool("draft"))
-		created = true
-	} else if p.bool("refresh-copy") {
-		remotePR, e = provider.UpdateBody(remotePR.Number, body)
-	} else {
-		remotePR, e = provider.View(remotePR.Number)
-	}
-	if e != nil {
-		return fail(e)
-	}
-	rec, e := recordPR(remotePR)
-	if e != nil {
-		return fail(e)
-	}
-	verb := "already exists"
-	if created {
+	verb := "updated"
+	if out.Created {
 		verb = "created"
 	}
 	draft := ""
-	if B(rec, "is_draft") {
+	if out.IsDraft {
 		draft = " draft"
 	}
-	fmt.Printf("PR #%s %s: [%s%s]\n%s\n", S(rec, "pr_number"), verb, S(rec, "state"), draft, S(rec, "url"))
-	if p.bool("open") {
-		_ = provider.Open(I(rec, "pr_number"))
-	}
+	fmt.Printf("PR #%d %s: [%s%s]\n%s\n", out.Number, verb, out.State, draft, out.URL)
 	return 0
 }
 func cmdCollectionAccept(args []string) int {
