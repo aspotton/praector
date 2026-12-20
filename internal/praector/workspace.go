@@ -264,16 +264,31 @@ func (w *GitWorkspace) gitQuiet(repo string, args ...string) CmdResult {
 	return r
 }
 
-// resolveBaseRemote mirrors the resolvePRRemote precedence inside the workspace layer
-// (a workspace->cli import would invert layering): branch.<base>.remote config, then
-// "origin", then a lone configured remote, then none. It returns "" when the
-// repository has no usable remote so callers short-circuit before any fetch or render.
-func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
-	r := w.gitQuiet(repo, "remote")
-	if strings.TrimSpace(r.Stdout) == "" {
-		return ""
-	}
-	remotes := strings.Fields(r.Stdout)
+// remoteChoice is the outcome of the single shared remote-precedence ladder. It lets the
+// two call sites (the PR path and the base-fetch path) consume ONE decision while each maps
+// failure to its own semantics: the PR call site turns the non-OK choices into its error
+// strings, while the base-fetch call site fails soft to "no remote configured" (no error,
+// no fetch, no event).
+type remoteChoice int
+
+const (
+	remoteOK remoteChoice = iota
+	remoteNoRemote
+	remoteAmbiguous
+	remoteExplicitMissing
+)
+
+// resolveRemoteFrom is the ONE remote-precedence ladder in the repository, shared by
+// resolvePRRemote (cli.go) and resolveBaseRemote (workspace.go) — both are in package
+// praector, so neither imports the other and no layering edge is involved. Precedence:
+// an explicit override (reachable ONLY from the PR call site, which is the sole caller
+// passing a non-empty explicit) must appear among the remotes; otherwise a
+// branch.<base>.remote that names a configured remote; then "origin"; then a lone
+// configured remote. It returns the chosen remote and why it could not choose. remotes is
+// the output of `git remote` and configured the output of
+// `git config --get branch.<base>.remote`, both supplied by the caller so the exec seam
+// stays with each call site (Run in cli, w.gitQuiet in the workspace).
+func resolveRemoteFrom(remotes []string, configured, explicit string) (string, remoteChoice) {
 	has := func(x string) bool {
 		for _, v := range remotes {
 			if v == x {
@@ -282,19 +297,38 @@ func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
 		}
 		return false
 	}
-	if c := w.gitQuiet(repo, "config", "--get", "branch."+base+".remote"); c.Code == 0 {
-		configured := strings.TrimSpace(c.Stdout)
-		if configured != "" && configured != "." && has(configured) {
-			return configured
+	if explicit != "" {
+		if !has(explicit) {
+			return "", remoteExplicitMissing
 		}
+		return explicit, remoteOK
+	}
+	if configured != "" && configured != "." && has(configured) {
+		return configured, remoteOK
 	}
 	if has("origin") {
-		return "origin"
+		return "origin", remoteOK
 	}
 	if len(remotes) == 1 {
-		return remotes[0]
+		return remotes[0], remoteOK
 	}
-	return ""
+	if len(remotes) == 0 {
+		return "", remoteNoRemote
+	}
+	return "", remoteAmbiguous
+}
+
+// resolveBaseRemote fails soft: it returns "" (no remote configured) whenever the shared
+// ladder cannot choose, so the base-fetch path short-circuits before any fetch or event.
+// resolvePRRemote's error strings never surface here.
+func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
+	r := w.gitQuiet(repo, "remote")
+	configured := ""
+	if c := w.gitQuiet(repo, "config", "--get", "branch."+base+".remote"); c.Code == 0 {
+		configured = strings.TrimSpace(c.Stdout)
+	}
+	remote, _ := resolveRemoteFrom(strings.Fields(r.Stdout), configured, "")
+	return remote
 }
 
 // refreshBaseRef performs the single bounded, non-interactive `git fetch <remote> <base>`

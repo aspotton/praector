@@ -365,3 +365,64 @@ func TestBaseFetchEnvOverridePosture(t *testing.T) {
 		t.Fatal("truthy env must override a file-disabled setting (env wins)")
 	}
 }
+
+// R2: the PR (cli resolvePRRemote) and base-fetch (workspace resolveBaseRemote) call sites
+// must resolve to the SAME remote for the SAME configuration (both funnel through the one
+// shared resolveRemoteFrom ladder), and the base path must fail soft where the PR path errors.
+func TestRemoteResolverSharedLadderAgreement(t *testing.T) {
+	git, err := RequireBinary("git")
+	if err != nil {
+		t.Skip("git unavailable")
+	}
+	newRepo := func(remotes ...[2]string) string {
+		dir := t.TempDir()
+		if _, e := Run(context.Background(), []string{git, "init", "-b", "main", dir}, "", nil, "", true); e != nil {
+			t.Fatal(e)
+		}
+		gitTest(t, dir, "config", "user.email", "p@t")
+		gitTest(t, dir, "config", "user.name", "P")
+		for _, r := range remotes {
+			gitTest(t, dir, "remote", "add", r[0], r[1])
+		}
+		return dir
+	}
+	s, cfg := newFakeStore(t)
+	w, e := NewGitWorkspace(s, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cases := []struct {
+		name        string
+		remotes     [][2]string
+		wantResolve string
+		baseEmpty   bool // true => base path yields "" (fail-soft); PR path may error
+	}{
+		{"origin", [][2]string{{"origin", "/x.git"}}, "origin", false},
+		{"lone-non-origin", [][2]string{{"upstream", "/x.git"}}, "upstream", false},
+		{"none", nil, "", true},
+		{"ambiguous-two", [][2]string{{"alpha", "/a.git"}, {"beta", "/b.git"}}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newRepo(tc.remotes...)
+			got := w.resolveBaseRemote(dir, "main")
+			if tc.baseEmpty {
+				if got != "" {
+					t.Fatalf("base path must fail soft to no-remote, got %q", got)
+				}
+			} else if got != tc.wantResolve {
+				t.Fatalf("base resolver chose %q want %q", got, tc.wantResolve)
+			}
+			// The PR call site agrees on the positive cases (no explicit override).
+			if !tc.baseEmpty {
+				pr, pe := resolvePRRemote(dir, "main", "")
+				if pe != nil {
+					t.Fatalf("PR resolver must not error here: %v", pe)
+				}
+				if pr != got {
+					t.Fatalf("PR resolver %q diverges from base resolver %q for the same config", pr, got)
+				}
+			}
+		})
+	}
+}
