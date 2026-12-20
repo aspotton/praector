@@ -309,7 +309,13 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 			} else if !B(out.Plan, "fast_forward") {
 				mode = "diverged (--no-ff required)"
 			}
-			return fmt.Sprintf("Acceptance plan for %s: %s @ %s -> %s @ %s (mode would be %s). No merge was performed.", S(out.Collection, "id"), S(out.Plan, "source_branch"), shortSHA(S(out.Plan, "source_commit")), out.Target, shortSHA(S(out.Plan, "target_commit")), mode), nil
+			line := fmt.Sprintf("Acceptance plan for %s: %s @ %s -> %s @ %s (mode would be %s). No merge was performed.", S(out.Collection, "id"), S(out.Plan, "source_branch"), shortSHA(S(out.Plan, "source_commit")), out.Target, shortSHA(S(out.Plan, "target_commit")), mode)
+			// Surface the ONE shared freshness line computed inside CollectionAccept verbatim
+			// (identical wording to the CLI accept path; empty for a no-remote project).
+			if out.Freshness != "" {
+				line += "\n" + out.Freshness
+			}
+			return line, nil
 		}},
 	"collection cleanup": {toolName: "praector_collection_cleanup", privileged: true, desc: "Remove completed collection/task worktrees (requires COMPLETE + accepted, or force).",
 		schema: objectSchema(map[string]any{"collection": stringProp, "delete_branches": boolProp, "force": boolProp}, "collection"),

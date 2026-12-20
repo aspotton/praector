@@ -1240,36 +1240,18 @@ func resolvePRRemote(repo, base, explicit string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	remotes := strings.Fields(r.Stdout)
-	has := func(x string) bool {
-		for _, v := range remotes {
-			if v == x {
-				return true
-			}
-		}
-		return false
-	}
-	if explicit != "" {
-		if !has(explicit) {
-			return "", fmt.Errorf("Git remote not found: %s", explicit)
-		}
-		return explicit, nil
-	}
-	r, _ = Run(context.Background(), []string{git, "-C", repo, "config", "--get", "branch." + base + ".remote"}, "", nil, "", false)
-	configured := strings.TrimSpace(r.Stdout)
-	if configured != "" && configured != "." && has(configured) {
-		return configured, nil
-	}
-	if has("origin") {
-		return "origin", nil
-	}
-	if len(remotes) == 1 {
-		return remotes[0], nil
-	}
-	if len(remotes) == 0 {
+	cr, _ := Run(context.Background(), []string{git, "-C", repo, "config", "--get", "branch." + base + ".remote"}, "", nil, "", false)
+	remote, choice := resolveRemoteFrom(strings.Fields(r.Stdout), strings.TrimSpace(cr.Stdout), explicit)
+	switch choice {
+	case remoteOK:
+		return remote, nil
+	case remoteExplicitMissing:
+		return "", fmt.Errorf("Git remote not found: %s", explicit)
+	case remoteNoRemote:
 		return "", fmt.Errorf("Repository has no Git remote. Add a GitHub remote before creating a PR.")
+	default:
+		return "", fmt.Errorf("Unable to choose a Git remote. Pass --remote explicitly.")
 	}
-	return "", fmt.Errorf("Unable to choose a Git remote. Pass --remote explicitly.")
 }
 func printPRPlan(c Row, plan Row, base, remote, title, body string, draft bool, existing Row) {
 	fmt.Printf("Collection: %s  %s\nHead:       %s @ %s\nBase:       %s\nRemote:     %s\n", S(c, "id"), S(c, "title"), S(plan, "source_branch"), shortSHA(S(plan, "source_commit")), base, remote)
@@ -1393,6 +1375,13 @@ func cmdCollectionAccept(args []string) int {
 		}
 	} else {
 		fmt.Println("Changes:    none relative to target")
+	}
+	// Base freshness, computed once in CollectionAccept and printed verbatim: the single
+	// shared line so a human sees, before clicking merge, whether the base drifted from the
+	// remote even when the local ff-only math still looks valid. Empty for a no-remote
+	// project (byte-identical output); reporting only, it never gates the decision.
+	if accOut.Freshness != "" {
+		fmt.Println(accOut.Freshness)
 	}
 	if existing != nil {
 		if S(existing, "source_commit") != S(plan, "source_commit") {
