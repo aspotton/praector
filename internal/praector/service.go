@@ -887,6 +887,18 @@ type CollectionPRPlanOutput struct {
 	Resolved   bool
 }
 
+// applyBaseFreshnessVerdict records the base-freshness fact into a pr_plans gate_verdicts
+// row. It is the ONE place that decision lives: it is written for every outcome EXCEPT the
+// zero/no_remote case, so a project with no configured remote keeps a byte-identical pr_plans
+// row (AC3). Freshness rides in the existing gate_verdicts JSON column — pr_plans must not
+// gain a column (schema floor). The credential-bearing detail is redacted before it is stored.
+func applyBaseFreshnessVerdict(gv Row, fresh BaseFreshness) {
+	if fresh.Outcome == "" || fresh.Outcome == "no_remote" {
+		return
+	}
+	gv["base_freshness"] = Row{"outcome": fresh.Outcome, "remote": fresh.Remote, "base": fresh.Base, "fetched_at": fresh.FetchedAt, "ref_age": fresh.RefAge, "upstream_ahead": fresh.UpstreamAhead, "local_ahead": fresh.LocalAhead, "detail": redactURLCredentials(fresh.Detail)}
+}
+
 // CollectionPRPlan validates acceptance, resolves base/remote/title, builds the
 // PR body, and surfaces any pre-delivery refusal. It performs no network call
 // and no process launch; the adapter performs push/provider delivery. When
@@ -969,9 +981,7 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 		// Persist the freshness ONLY when a remote is configured; a no-remote collection
 		// keeps a byte-identical pr_plans row (AC3). Freshness rides in the existing
 		// gate_verdicts JSON column — pr_plans may not gain a column (schema floor).
-		if fresh.Outcome != "" && fresh.Outcome != "no_remote" {
-			gv["base_freshness"] = Row{"outcome": fresh.Outcome, "remote": fresh.Remote, "base": fresh.Base, "fetched_at": fresh.FetchedAt, "ref_age": fresh.RefAge, "upstream_ahead": fresh.UpstreamAhead, "local_ahead": fresh.LocalAhead, "detail": redactURLCredentials(fresh.Detail)}
-		}
+		applyBaseFreshnessVerdict(gv, fresh)
 		rec, pe := s.store.RecordPRPlan(PRPlanRecord{
 			ProjectID: S(project, "id"), CollectionID: S(c, "id"), HeadSHA: S(plan, "source_commit"),
 			Base: base, Remote: remote, SourceBranch: S(plan, "source_branch"),
@@ -1185,6 +1195,11 @@ type CollectionAcceptOutput struct {
 	Target     string
 	Plan       Row
 	Existing   Row
+	// Freshness is the single shared base-freshness line (BaseFreshness.Rendered()) computed
+	// exactly once for this accept call, so the CLI and MCP acceptance renderers surface the
+	// merge truth with IDENTICAL wording and cannot drift. It is reporting only: empty for a
+	// no-remote project (byte-identical output) and never gates the merge decision.
+	Freshness string
 }
 
 // CollectionAccept validates acceptance, resolves the target, and builds the
@@ -1218,7 +1233,12 @@ func (s *Service) CollectionAccept(ctx context.Context, in CollectionAcceptInput
 	if e != nil {
 		return CollectionAcceptOutput{}, e
 	}
-	return CollectionAcceptOutput{Collection: c, Project: project, Target: target, Plan: plan, Existing: existing}, nil
+	// Compute base freshness EXACTLY ONCE, network-free (BaseFreshness is local rev-list/
+	// reflog reads; remote="" so it resolves internally and short-circuits to empty for a
+	// no-remote project), and surface it as a single field so both the CLI and MCP acceptance
+	// renderers print the same string verbatim. Reporting only — it never blocks acceptance.
+	fresh := w.BaseFreshness(w.RepoRoot(project), project, c, target, "")
+	return CollectionAcceptOutput{Collection: c, Project: project, Target: target, Plan: plan, Existing: existing, Freshness: fresh.Rendered()}, nil
 }
 
 // CollectionCleanupInput is the input for `praector collection cleanup COL-ID`.

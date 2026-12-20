@@ -331,12 +331,53 @@ func TestBaseFreshnessRendererShape(t *testing.T) {
 			t.Fatalf("stale rendering missing %q:\n%s", x, got)
 		}
 	}
-	ff := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
-	if g := ff.Rendered(); !strings.Contains(g, "Base freshness: fetch_failed - origin/main") || !strings.Contains(g, "never-fetched") {
-		t.Fatalf("fetch_failed/never-fetched rendering wrong:\n%s", g)
+	// R4: a never-attempted fetch (remote configured, no BASE_FETCH* event) must NOT claim a
+	// completed or failed fetch. The old assertion pinned this defect (it required the
+	// "never-fetched" wording produced by the pre-fix fetch_failed path); it is deliberately
+	// corrected to require never-attempted text instead.
+	na := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
+	gna := na.Rendered()
+	if !strings.Contains(gna, "fetch not attempted") {
+		t.Fatalf("never-attempted must render a not-attempted line:\n%s", gna)
+	}
+	for _, forbidden := range []string{"did not complete", "succeeded", " completed"} {
+		if strings.Contains(strings.ToLower(gna), strings.ToLower(forbidden)) {
+			t.Fatalf("never-attempted text must claim neither a completed nor a failed fetch, found %q:\n%s", forbidden, gna)
+		}
 	}
 	if (BaseFreshness{Outcome: "no_remote"}).Rendered() != "" {
 		t.Fatal("no_remote must render empty")
+	}
+}
+
+// R4/qa_directive:4: the THREE never-attempted-adjacent shapes must render distinctly —
+// fetch-attempted-and-failed, fetch-never-attempted, and no-remote — so the label is truthful
+// rather than asserting a fetch that never happened. Green tests alone are NOT R4 evidence;
+// this test is the checkable artifact.
+func TestBaseFreshnessNeverAttemptedDistinct(t *testing.T) {
+	// (1) fetch attempted and failed: a BASE_FETCH_FAILED event exists -> Attempted, error_tail.
+	failed := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", Attempted: true, Detail: "authentication required"}
+	gf := failed.Rendered()
+	if !strings.Contains(gf, "fetch did not complete") || !strings.Contains(gf, "authentication required") {
+		t.Fatalf("attempted-and-failed must render a did-not-complete line with the reason:\n%s", gf)
+	}
+	// (2) fetch never attempted: no event at all.
+	na := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
+	gn := na.Rendered()
+	if !strings.Contains(gn, "fetch not attempted") {
+		t.Fatalf("never-attempted must render the not-attempted line:\n%s", gn)
+	}
+	// (3) no remote configured: empty.
+	nr := (BaseFreshness{Outcome: "no_remote"}).Rendered()
+	// All three renderings must be mutually distinct.
+	if gf == gn || gn == nr || gf == nr {
+		t.Fatalf("the three shapes must render distinctly:\nfailed=%q\nnever=%q\nno_remote=%q", gf, gn, nr)
+	}
+	// The never-attempted text claims neither a completed nor a failed fetch.
+	for _, forbidden := range []string{"did not complete", "succeeded"} {
+		if strings.Contains(strings.ToLower(gn), strings.ToLower(forbidden)) {
+			t.Fatalf("never-attempted text must not claim %q:\n%s", forbidden, gn)
+		}
 	}
 }
 
@@ -363,5 +404,114 @@ func TestBaseFetchEnvOverridePosture(t *testing.T) {
 	t.Setenv("PRAECTOR_BASE_FETCH", "yes")
 	if !off.BaseFetchEnabled() {
 		t.Fatal("truthy env must override a file-disabled setting (env wins)")
+	}
+}
+
+// R2: the PR (cli resolvePRRemote) and base-fetch (workspace resolveBaseRemote) call sites
+// must resolve to the SAME remote for the SAME configuration (both funnel through the one
+// shared resolveRemoteFrom ladder), and the base path must fail soft where the PR path errors.
+func TestRemoteResolverSharedLadderAgreement(t *testing.T) {
+	git, err := RequireBinary("git")
+	if err != nil {
+		t.Skip("git unavailable")
+	}
+	newRepo := func(remotes ...[2]string) string {
+		dir := t.TempDir()
+		if _, e := Run(context.Background(), []string{git, "init", "-b", "main", dir}, "", nil, "", true); e != nil {
+			t.Fatal(e)
+		}
+		gitTest(t, dir, "config", "user.email", "p@t")
+		gitTest(t, dir, "config", "user.name", "P")
+		for _, r := range remotes {
+			gitTest(t, dir, "remote", "add", r[0], r[1])
+		}
+		return dir
+	}
+	s, cfg := newFakeStore(t)
+	w, e := NewGitWorkspace(s, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cases := []struct {
+		name        string
+		remotes     [][2]string
+		wantResolve string
+		baseEmpty   bool // true => base path yields "" (fail-soft); PR path may error
+	}{
+		{"origin", [][2]string{{"origin", "/x.git"}}, "origin", false},
+		{"lone-non-origin", [][2]string{{"upstream", "/x.git"}}, "upstream", false},
+		{"none", nil, "", true},
+		{"ambiguous-two", [][2]string{{"alpha", "/a.git"}, {"beta", "/b.git"}}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newRepo(tc.remotes...)
+			got := w.resolveBaseRemote(dir, "main")
+			if tc.baseEmpty {
+				if got != "" {
+					t.Fatalf("base path must fail soft to no-remote, got %q", got)
+				}
+			} else if got != tc.wantResolve {
+				t.Fatalf("base resolver chose %q want %q", got, tc.wantResolve)
+			}
+			// The PR call site agrees on the positive cases (no explicit override).
+			if !tc.baseEmpty {
+				pr, pe := resolvePRRemote(dir, "main", "")
+				if pe != nil {
+					t.Fatalf("PR resolver must not error here: %v", pe)
+				}
+				if pr != got {
+					t.Fatalf("PR resolver %q diverges from base resolver %q for the same config", pr, got)
+				}
+			}
+		})
+	}
+}
+
+// R5: the auto-Closes inference is guarded to a single DISTINCT github.com issue. Repeated
+// identical URLs still close (AC7); several distinct issues reference only (no keyword) with an
+// explicit no-auto-close note; a non-github.com /issues/N URL gains NO closing keyword.
+func TestPRLinkGuardsClosingKeyword(t *testing.T) {
+	tasks := Rows{{"profile": "implement", "status": "COMPLETE", "title": "i", "result": Row{"pr_summary": "s"}}}
+	build := func(obj string) string {
+		return BuildPullRequestBody(Row{"id": "COL-1", "title": "T", "objective": obj, "integration_branch": "i"}, tasks, "abcdef123456")
+	}
+	// Single github issue -> reference + close (AC7 preserved).
+	single := build("Fix per https://github.com/o/r/issues/10.")
+	if !strings.Contains(single, "- Closes: https://github.com/o/r/issues/10") {
+		t.Fatalf("single distinct issue must still close:\n%s", single)
+	}
+	// Repeated SAME url -> still exactly one close (distinct-identity, not occurrence).
+	dup := build("See https://github.com/o/r/issues/10 and again https://github.com/o/r/issues/10.")
+	if !strings.Contains(dup, "- Closes: https://github.com/o/r/issues/10") {
+		t.Fatalf("a repeated identical URL must still close:\n%s", dup)
+	}
+	if n := strings.Count(dup, "- Closes:"); n != 1 {
+		t.Fatalf("repeated URL must emit exactly one Closes keyword, got %d:\n%s", n, dup)
+	}
+	// Two DISTINCT github issues -> references only, no closing keyword, explicit note.
+	multi := build("Relates https://github.com/o/r/issues/10 and supersedes https://github.com/o/r/issues/11")
+	if strings.Contains(multi, "- Closes:") || strings.Contains(multi, "Closes ") {
+		t.Fatalf("multi-distinct issues must NOT emit any closing keyword:\n%s", multi)
+	}
+	for _, u := range []string{"issues/10", "issues/11"} {
+		if !strings.Contains(multi, u) {
+			t.Fatalf("multi case must reference %s:\n%s", u, multi)
+		}
+	}
+	if !strings.Contains(multi, "none are auto-closed") {
+		t.Fatalf("multi case must state nothing is auto-closed:\n%s", multi)
+	}
+	// A non-github /issues/N URL gains no keyword (and is not referenced).
+	gitlab := build("See https://gitlab.com/o/r/issues/10 for context")
+	if strings.Contains(gitlab, "Closes") || strings.Contains(gitlab, "gitlab.com/o/r/issues/10") {
+		t.Fatalf("a non-github.com issue URL must gain no closing keyword or reference:\n%s", gitlab)
+	}
+	// Trailing sentence punctuation must be stripped from the emitted link.
+	punct := build("Fix https://github.com/o/r/issues/10.")
+	if !strings.Contains(punct, "- Closes: https://github.com/o/r/issues/10\n") && !strings.HasSuffix(strings.TrimSpace(punct), "issues/10") {
+		if strings.Contains(punct, "issues/10.") {
+			t.Fatalf("trailing punctuation must be stripped:\n%s", punct)
+		}
 	}
 }

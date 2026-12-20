@@ -3211,6 +3211,33 @@ func (s *Store) ListEvents(pid, cid, tid, eventType, sinceCreatedAt, sinceID str
 	return s.Query(q)
 }
 
+// LatestEventByTypes returns the single most recent event for a collection among the
+// supplied event types, or (nil, false, nil) when none exists. It is the ONE durable home
+// for the "latest event across a set of types by collection" read that the git-layer
+// base-freshness renderer needs, so that renderer no longer hand-builds SQL against the
+// events table (the single-named-source invariant). The selection is deliberately identical
+// to the read it replaces: event_type IN (...) AND collection_id = cid, ordered created_at
+// DESC then id DESC, LIMIT 1 — the id tie-break matters because events share DATETIME(6)
+// resolution, so "which event wins when several exist" cannot drift. It runs on the public
+// withLock-acquiring Query path (never queryLocked) so a caller that holds no store lock —
+// the BaseFreshness/acceptance read path — cannot deadlock the write path. found is false
+// when no matching event exists. It is read-only and needs no running daemon.
+func (s *Store) LatestEventByTypes(cid string, eventTypes []string) (row Row, found bool, err error) {
+	if cid == "" || len(eventTypes) == 0 {
+		return nil, false, nil
+	}
+	in := make([]string, 0, len(eventTypes))
+	for _, t := range eventTypes {
+		in = append(in, SQLLiteral(t))
+	}
+	q := "SELECT event_type,payload_json FROM events WHERE collection_id=" + SQLLiteral(cid) + " AND event_type IN (" + strings.Join(in, ",") + ") ORDER BY created_at DESC, id DESC LIMIT 1"
+	rows, err := s.Query(q)
+	if err != nil || len(rows) == 0 {
+		return nil, false, err
+	}
+	return rows[0], true, nil
+}
+
 // EventCreatedAt resolves the created_at of a single events row by id. The SSE
 // layer uses it to turn a Last-Event-ID (an EVT id, which is not monotonic) into
 // the (created_at,id) cursor for a scoped replay via ListEvents. found is false

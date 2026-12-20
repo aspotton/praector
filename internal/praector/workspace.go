@@ -264,16 +264,31 @@ func (w *GitWorkspace) gitQuiet(repo string, args ...string) CmdResult {
 	return r
 }
 
-// resolveBaseRemote mirrors the resolvePRRemote precedence inside the workspace layer
-// (a workspace->cli import would invert layering): branch.<base>.remote config, then
-// "origin", then a lone configured remote, then none. It returns "" when the
-// repository has no usable remote so callers short-circuit before any fetch or render.
-func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
-	r := w.gitQuiet(repo, "remote")
-	if strings.TrimSpace(r.Stdout) == "" {
-		return ""
-	}
-	remotes := strings.Fields(r.Stdout)
+// remoteChoice is the outcome of the single shared remote-precedence ladder. It lets the
+// two call sites (the PR path and the base-fetch path) consume ONE decision while each maps
+// failure to its own semantics: the PR call site turns the non-OK choices into its error
+// strings, while the base-fetch call site fails soft to "no remote configured" (no error,
+// no fetch, no event).
+type remoteChoice int
+
+const (
+	remoteOK remoteChoice = iota
+	remoteNoRemote
+	remoteAmbiguous
+	remoteExplicitMissing
+)
+
+// resolveRemoteFrom is the ONE remote-precedence ladder in the repository, shared by
+// resolvePRRemote (cli.go) and resolveBaseRemote (workspace.go) — both are in package
+// praector, so neither imports the other and no layering edge is involved. Precedence:
+// an explicit override (reachable ONLY from the PR call site, which is the sole caller
+// passing a non-empty explicit) must appear among the remotes; otherwise a
+// branch.<base>.remote that names a configured remote; then "origin"; then a lone
+// configured remote. It returns the chosen remote and why it could not choose. remotes is
+// the output of `git remote` and configured the output of
+// `git config --get branch.<base>.remote`, both supplied by the caller so the exec seam
+// stays with each call site (Run in cli, w.gitQuiet in the workspace).
+func resolveRemoteFrom(remotes []string, configured, explicit string) (string, remoteChoice) {
 	has := func(x string) bool {
 		for _, v := range remotes {
 			if v == x {
@@ -282,19 +297,38 @@ func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
 		}
 		return false
 	}
-	if c := w.gitQuiet(repo, "config", "--get", "branch."+base+".remote"); c.Code == 0 {
-		configured := strings.TrimSpace(c.Stdout)
-		if configured != "" && configured != "." && has(configured) {
-			return configured
+	if explicit != "" {
+		if !has(explicit) {
+			return "", remoteExplicitMissing
 		}
+		return explicit, remoteOK
+	}
+	if configured != "" && configured != "." && has(configured) {
+		return configured, remoteOK
 	}
 	if has("origin") {
-		return "origin"
+		return "origin", remoteOK
 	}
 	if len(remotes) == 1 {
-		return remotes[0]
+		return remotes[0], remoteOK
 	}
-	return ""
+	if len(remotes) == 0 {
+		return "", remoteNoRemote
+	}
+	return "", remoteAmbiguous
+}
+
+// resolveBaseRemote fails soft: it returns "" (no remote configured) whenever the shared
+// ladder cannot choose, so the base-fetch path short-circuits before any fetch or event.
+// resolvePRRemote's error strings never surface here.
+func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
+	r := w.gitQuiet(repo, "remote")
+	configured := ""
+	if c := w.gitQuiet(repo, "config", "--get", "branch."+base+".remote"); c.Code == 0 {
+		configured = strings.TrimSpace(c.Stdout)
+	}
+	remote, _ := resolveRemoteFrom(strings.Fields(r.Stdout), configured, "")
+	return remote
 }
 
 // refreshBaseRef performs the single bounded, non-interactive `git fetch <remote> <base>`
@@ -346,6 +380,7 @@ type BaseFreshness struct {
 	LocalAhead    int      `json:"local_ahead"`    // remote/base..<base> (issue-literal)
 	LocalLog      []string `json:"local_log"`      // capped oneline listing (issue-literal)
 	NeverFetched  bool     `json:"never_fetched"`  // no fetch: reflog entry for the remote ref
+	Attempted     bool     `json:"attempted"`      // a BASE_FETCH* event exists (a fetch ran)
 	Detail        string   `json:"detail"`         // redacted short reason
 }
 
@@ -358,11 +393,18 @@ func (b BaseFreshness) Rendered() string {
 	case "", "no_remote":
 		return ""
 	case "fetch_failed":
+		if !b.Attempted {
+			// Never-attempted: a remote is configured but no fetch was ever issued (no
+			// BASE_FETCH* event and no fetch: reflog). The line must claim neither a completed
+			// nor a failed fetch — that is the whole point of R4 (shapes: no tracking ref and
+			// no event, or the knob resolved OFF before any fetch).
+			return fmt.Sprintf("Base freshness: fetch_failed - %s/%s fetch not attempted (no fetch was issued); continuing with the last known base ref", b.Remote, b.Base) + b.listing()
+		}
 		line := fmt.Sprintf("Base freshness: fetch_failed - %s/%s fetch did not complete", b.Remote, b.Base)
 		if b.Detail != "" {
 			line += ": " + b.Detail
 		} else if b.NeverFetched {
-			line += " (never-fetched: no fetched remote-tracking ref)"
+			line += " (no fetched remote-tracking ref)"
 		}
 		line += "; continuing with the last known base ref"
 		return line + b.listing()
@@ -420,11 +462,19 @@ func (w *GitWorkspace) BaseFreshness(repo string, project, collection Row, base,
 	}
 	tracked := "refs/remotes/" + remote + "/" + base
 	refOK := w.gitQuiet(repo, "rev-parse", "--verify", "--quiet", tracked).Code == 0
-	failed := w.latestFetchFailed(S(collection, "id"))
+	// One read of the latest base-fetch event drives the truthfulness fields: Attempted is
+	// true only when a BASE_FETCH* event actually exists (a fetch ran), and failed only when
+	// that latest event is a failure. Absence of both (no event at all) is the never-attempted
+	// state, which must render as neither a completed nor a failed fetch (R4).
+	lastType := w.latestFetchType(S(collection, "id"))
+	bf.Attempted = lastType != ""
+	failed := lastType == "BASE_FETCH_FAILED"
 	if !refOK {
 		bf.Outcome = "fetch_failed"
 		bf.NeverFetched = true
-		bf.Detail = w.latestFetchDetail(S(collection, "id"))
+		if failed {
+			bf.Detail = w.latestFetchDetail(S(collection, "id"))
+		}
 		return bf
 	}
 	bf.UpstreamAhead = w.countCommits(repo, base+".."+tracked)
@@ -453,14 +503,6 @@ func (w *GitWorkspace) driftLog(repo, base, tracked string, upstreamAhead int) [
 	return w.onelineLog(repo, tracked+".."+base, baseFetchCap)
 }
 
-// latestFetchFailed reports whether the most recent base-fetch event for the collection
-// is a failure (the distinct fetch_failed outcome source of truth vs. a mere never-fetched
-// ref that was never fetched at all).
-func (w *GitWorkspace) latestFetchFailed(cid string) bool {
-	typ := w.latestFetchType(cid)
-	return typ == "BASE_FETCH_FAILED"
-}
-
 // latestFetchDetail returns the redacted error_tail stored on the latest fetch event, if any.
 func (w *GitWorkspace) latestFetchDetail(cid string) string {
 	typ, payload := w.latestFetchEvent(cid)
@@ -479,11 +521,14 @@ func (w *GitWorkspace) latestFetchEvent(cid string) (string, Row) {
 	if w.Store == nil || cid == "" {
 		return "", nil
 	}
-	rows, err := w.Store.Query("SELECT event_type,payload_json FROM events WHERE collection_id=" + SQLLiteral(cid) + " AND event_type IN (" + SQLLiteral(baseFetchEventTypes[0]) + "," + SQLLiteral(baseFetchEventTypes[1]) + ") ORDER BY created_at DESC, id DESC LIMIT 1")
-	if err != nil || len(rows) == 0 {
+	// The selection semantics (created_at DESC, id DESC LIMIT 1 over the two base-fetch
+	// types) live in exactly one place: the store's LatestEventByTypes accessor, on the
+	// public Query path so the freshness read can never deadlock the write path.
+	row, found, err := w.Store.LatestEventByTypes(cid, baseFetchEventTypes)
+	if err != nil || !found {
 		return "", nil
 	}
-	return S(rows[0], "event_type"), JSONMap(S(rows[0], "payload_json"))
+	return S(row, "event_type"), JSONMap(S(row, "payload_json"))
 }
 
 func (w *GitWorkspace) countCommits(repo, revRange string) int {

@@ -764,27 +764,41 @@ successful fetch, seeds the integration branch from the freshly-updated
 `refs/remotes/<remote>/<base>` instead of the local base branch. This is the single fetch
 site: it never runs again for that Collection, so an in-flight Collection's base and each
 task's durable `base_commit` can never move mid-Collection. The fetch resolves the remote
-the same way PR delivery does (`branch.<base>.remote` config, then `origin`, then a single
-configured remote). A project with **no configured remote** is unaffected: no fetch runs,
-no event is recorded, and every emitted surface stays byte-identical to before.
+through the one shared precedence ladder that PR delivery also uses (`branch.<base>.remote`
+config, then `origin`, then a single configured remote); on the base-fetch side an
+unresolvable remote fails soft to "no remote configured" (no fetch, no event). A project with
+**no configured remote** is unaffected: no fetch runs, no event is recorded, and every emitted
+surface stays byte-identical to before.
 
-The result is made visible with identical wording in the three places a delivery decision is
-already read — the `collection pr` / `--dry-run` output, the persisted `pr_plans` row, and
-the PR body footer — as a single `Base freshness:` line carrying the outcome, a fetched-at
-timestamp/ref age, and both drift counts (upstream-ahead `git rev-list --count
+The result is made visible with identical wording in the four places a merge/delivery decision
+is already read — the `collection pr` / `--dry-run` output, the persisted `pr_plans` row, the
+PR body footer, and the acceptance output (`praector collection accept` and the MCP
+`collection accept` tool, which is the last thing an operator reads before clicking merge) — as
+a single `Base freshness:` line carrying the outcome, a fetched-at timestamp/ref age, and both
+drift counts (upstream-ahead `git rev-list --count
 <base>..refs/remotes/<remote>/<base>` and the issue-literal local-ahead
 `git log --oneline refs/remotes/<remote>/<base>..<base>`), followed by a short capped
-`git log --oneline` listing. The four outcomes render distinctly:
+`git log --oneline` listing. It is computed exactly once per operation and rendered verbatim by
+one shared helper — no surface reformats it or issues network to render it, and on the
+acceptance side it is purely reporting: it never changes the ff-only/no-ff computation and never
+blocks an acceptance. The four persisted outcomes render distinctly:
 
 - `fresh` — the local base is level with its remote-tracking ref (both drift counts 0).
 - `stale` — the local base diverges from `refs/remotes/<remote>/<base>` in either direction;
   a remote-tracking ref that exists but carries no `fetch:` reflog entry renders inside
   `stale` with an explicit `never-fetched` qualifier (there is no fifth outcome).
-- `fetch_failed` — the origin fetch did not complete (unreachable URL, missing ref, auth
-  failure, or the bounded timeout). Praector prints a loud `WARNING:` to stderr and records a
-  durable `BASE_FETCH_FAILED` audit event with a redacted, capped error tail, then continues
-  exactly as before against the last known base ref. A fetch failure never fails or blocks a
-  Collection; a successful fetch records a `BASE_FETCHED` event.
+- `fetch_failed` — either the origin fetch was attempted and did not complete (unreachable URL,
+  missing ref, auth failure, or the bounded timeout), or no fetch was ever attempted against a
+  configured remote (no `BASE_FETCH*` event and no fetched ref — e.g. the knob resolved off, or
+  a remote that has never been fetched). In the attempted-and-failed case Praector prints a
+  loud `WARNING:` to stderr and records a durable `BASE_FETCH_FAILED` audit event with a
+  redacted, capped error tail; in the never-attempted case it records nothing. In both the
+  persisted outcome label stays `fetch_failed` (the four-label contract holds) while the
+  rendered text is truthful: it says "fetch did not complete" only when a fetch actually ran and
+  failed, and "fetch not attempted (no fetch was issued)" when none was, so it never claims a
+  completed or failed fetch that did not happen. Praector then continues exactly as before
+  against the last known base ref; neither case ever fails or blocks a Collection. A successful
+  fetch records a `BASE_FETCHED` event.
 - `no_remote` — no remote is configured. This is a no-op: no freshness line is emitted at
   all, so the text is byte-identical to today.
 
