@@ -161,12 +161,19 @@ worktree/branch removal) — none of which themselves push, merge, or finalize
 acceptance into the base branch) sit behind a separate,
 default-off `privileged` opt-in. A separate, default-off `allow_external` opt-in
 now lets the listener bind a **non-loopback** address for host-based agents (e.g.
-Docker containers reaching the host via `host.docker.internal`); it is
-**unauthenticated**, only relaxes the authority gate to a CSRF/DNS-rebinding-shaped
-Origin check, prints a loud startup warning, and is orthogonal to the deferred
-2026-07-28 transport-shape redesign. Authentication, TLS, and a proper remote
-boundary remain deferred roadmap work. The remaining work below (authenticated
-remote transport, richer escalation integration) stays on the roadmap.
+Docker containers reaching the host via `host.docker.internal`); a non-loopback bind
+now **requires a shared static bearer token** (`[mcp] token` / `PRAECTOR_MCP_TOKEN`) and
+refuses to start without one, and the token gates every request (tool calls, list
+surfaces, and the SSE `GET` alike) with a constant-time `Authorization: Bearer` check
+before dispatch — **transport authentication only**, not OAuth 2.1 conformance and not
+authorization (it bypasses no review/acceptance/privileged gate). `allow_external`
+still only relaxes the authority gate to a CSRF/DNS-rebinding-shaped Origin check on top
+of the token gate, prints a loud startup warning, and is orthogonal to the deferred
+2026-07-28 transport-shape redesign. A loopback bind without a token is unchanged (no
+authentication added). A full remote boundary with proper authentication (OAuth 2.1
+authorization-server flow), TLS, and per-caller authorization remains deferred roadmap
+work. The remaining work below (authenticated remote transport, richer escalation
+integration) stays on the roadmap.
 
 ### Shared service/operation layer
 
