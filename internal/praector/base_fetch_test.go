@@ -331,12 +331,53 @@ func TestBaseFreshnessRendererShape(t *testing.T) {
 			t.Fatalf("stale rendering missing %q:\n%s", x, got)
 		}
 	}
-	ff := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
-	if g := ff.Rendered(); !strings.Contains(g, "Base freshness: fetch_failed - origin/main") || !strings.Contains(g, "never-fetched") {
-		t.Fatalf("fetch_failed/never-fetched rendering wrong:\n%s", g)
+	// R4: a never-attempted fetch (remote configured, no BASE_FETCH* event) must NOT claim a
+	// completed or failed fetch. The old assertion pinned this defect (it required the
+	// "never-fetched" wording produced by the pre-fix fetch_failed path); it is deliberately
+	// corrected to require never-attempted text instead.
+	na := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
+	gna := na.Rendered()
+	if !strings.Contains(gna, "fetch not attempted") {
+		t.Fatalf("never-attempted must render a not-attempted line:\n%s", gna)
+	}
+	for _, forbidden := range []string{"did not complete", "succeeded", " completed"} {
+		if strings.Contains(strings.ToLower(gna), strings.ToLower(forbidden)) {
+			t.Fatalf("never-attempted text must claim neither a completed nor a failed fetch, found %q:\n%s", forbidden, gna)
+		}
 	}
 	if (BaseFreshness{Outcome: "no_remote"}).Rendered() != "" {
 		t.Fatal("no_remote must render empty")
+	}
+}
+
+// R4/qa_directive:4: the THREE never-attempted-adjacent shapes must render distinctly —
+// fetch-attempted-and-failed, fetch-never-attempted, and no-remote — so the label is truthful
+// rather than asserting a fetch that never happened. Green tests alone are NOT R4 evidence;
+// this test is the checkable artifact.
+func TestBaseFreshnessNeverAttemptedDistinct(t *testing.T) {
+	// (1) fetch attempted and failed: a BASE_FETCH_FAILED event exists -> Attempted, error_tail.
+	failed := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", Attempted: true, Detail: "authentication required"}
+	gf := failed.Rendered()
+	if !strings.Contains(gf, "fetch did not complete") || !strings.Contains(gf, "authentication required") {
+		t.Fatalf("attempted-and-failed must render a did-not-complete line with the reason:\n%s", gf)
+	}
+	// (2) fetch never attempted: no event at all.
+	na := BaseFreshness{Outcome: "fetch_failed", Remote: "origin", Base: "main", NeverFetched: true}
+	gn := na.Rendered()
+	if !strings.Contains(gn, "fetch not attempted") {
+		t.Fatalf("never-attempted must render the not-attempted line:\n%s", gn)
+	}
+	// (3) no remote configured: empty.
+	nr := (BaseFreshness{Outcome: "no_remote"}).Rendered()
+	// All three renderings must be mutually distinct.
+	if gf == gn || gn == nr || gf == nr {
+		t.Fatalf("the three shapes must render distinctly:\nfailed=%q\nnever=%q\nno_remote=%q", gf, gn, nr)
+	}
+	// The never-attempted text claims neither a completed nor a failed fetch.
+	for _, forbidden := range []string{"did not complete", "succeeded"} {
+		if strings.Contains(strings.ToLower(gn), strings.ToLower(forbidden)) {
+			t.Fatalf("never-attempted text must not claim %q:\n%s", forbidden, gn)
+		}
 	}
 }
 

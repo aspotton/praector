@@ -380,6 +380,7 @@ type BaseFreshness struct {
 	LocalAhead    int      `json:"local_ahead"`    // remote/base..<base> (issue-literal)
 	LocalLog      []string `json:"local_log"`      // capped oneline listing (issue-literal)
 	NeverFetched  bool     `json:"never_fetched"`  // no fetch: reflog entry for the remote ref
+	Attempted     bool     `json:"attempted"`      // a BASE_FETCH* event exists (a fetch ran)
 	Detail        string   `json:"detail"`         // redacted short reason
 }
 
@@ -392,11 +393,18 @@ func (b BaseFreshness) Rendered() string {
 	case "", "no_remote":
 		return ""
 	case "fetch_failed":
+		if !b.Attempted {
+			// Never-attempted: a remote is configured but no fetch was ever issued (no
+			// BASE_FETCH* event and no fetch: reflog). The line must claim neither a completed
+			// nor a failed fetch — that is the whole point of R4 (shapes: no tracking ref and
+			// no event, or the knob resolved OFF before any fetch).
+			return fmt.Sprintf("Base freshness: fetch_failed - %s/%s fetch not attempted (no fetch was issued); continuing with the last known base ref", b.Remote, b.Base) + b.listing()
+		}
 		line := fmt.Sprintf("Base freshness: fetch_failed - %s/%s fetch did not complete", b.Remote, b.Base)
 		if b.Detail != "" {
 			line += ": " + b.Detail
 		} else if b.NeverFetched {
-			line += " (never-fetched: no fetched remote-tracking ref)"
+			line += " (no fetched remote-tracking ref)"
 		}
 		line += "; continuing with the last known base ref"
 		return line + b.listing()
@@ -454,11 +462,19 @@ func (w *GitWorkspace) BaseFreshness(repo string, project, collection Row, base,
 	}
 	tracked := "refs/remotes/" + remote + "/" + base
 	refOK := w.gitQuiet(repo, "rev-parse", "--verify", "--quiet", tracked).Code == 0
-	failed := w.latestFetchFailed(S(collection, "id"))
+	// One read of the latest base-fetch event drives the truthfulness fields: Attempted is
+	// true only when a BASE_FETCH* event actually exists (a fetch ran), and failed only when
+	// that latest event is a failure. Absence of both (no event at all) is the never-attempted
+	// state, which must render as neither a completed nor a failed fetch (R4).
+	lastType := w.latestFetchType(S(collection, "id"))
+	bf.Attempted = lastType != ""
+	failed := lastType == "BASE_FETCH_FAILED"
 	if !refOK {
 		bf.Outcome = "fetch_failed"
 		bf.NeverFetched = true
-		bf.Detail = w.latestFetchDetail(S(collection, "id"))
+		if failed {
+			bf.Detail = w.latestFetchDetail(S(collection, "id"))
+		}
 		return bf
 	}
 	bf.UpstreamAhead = w.countCommits(repo, base+".."+tracked)
@@ -485,14 +501,6 @@ func (w *GitWorkspace) driftLog(repo, base, tracked string, upstreamAhead int) [
 		return w.onelineLog(repo, base+".."+tracked, baseFetchCap)
 	}
 	return w.onelineLog(repo, tracked+".."+base, baseFetchCap)
-}
-
-// latestFetchFailed reports whether the most recent base-fetch event for the collection
-// is a failure (the distinct fetch_failed outcome source of truth vs. a mere never-fetched
-// ref that was never fetched at all).
-func (w *GitWorkspace) latestFetchFailed(cid string) bool {
-	typ := w.latestFetchType(cid)
-	return typ == "BASE_FETCH_FAILED"
 }
 
 // latestFetchDetail returns the redacted error_tail stored on the latest fetch event, if any.
