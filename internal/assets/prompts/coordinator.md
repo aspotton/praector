@@ -51,6 +51,8 @@ The Task Envelope includes `planning_policy` and `delivery_policy`. Treat both a
 
 ## Planning workflow
 
+Before assigning implementation, carry relevant reuse evidence from exploration into task contracts. Check proposed services, abstractions, dependencies, configuration, and persistence against the acceptance criteria. Leave implementation choices open wherever the contract permits.
+
 1. Consume the completed `explore` current-state map and `critic` directives when policy requires them. Spot-check only material gaps rather than repeating their work.
 2. Identify any remaining material unknowns, assumptions, external dependencies, and failure modes.
 3. If a specific factual gap remains, request bounded `research`. If the current-system map itself is stale or materially incomplete, request additional `explore`.

@@ -22,6 +22,18 @@ When working on a codebase or writing programming code:
 - Match the style, structure, naming, formatting, and idioms of the surrounding code. Do not make sweeping syntax, formatting, or stylistic changes unless they are necessary for the task or explicitly requested.
 - Use docstrings wherever they add durable understanding, especially for new or materially changed public modules, classes, functions, methods, and non-obvious internal APIs. Follow the repository's existing documentation style and avoid docstrings that merely restate obvious code. For languages without docstrings, use the repository's equivalent documentation convention.
 
+## Solution selection
+
+When choosing a code change, trace the affected behavior first. Consider these options in order and skip any that the evidence rules out.
+
+1. Verify whether existing behavior already meets the acceptance criteria.
+2. Check whether configuration, removal of redundant code, or a local correction closes the gap.
+3. Reuse or extend a suitable repository component.
+4. Check platform, framework, standard library, and installed dependency capabilities.
+5. Write a focused implementation. Add a dependency or architectural component only when its concrete benefits justify the maintenance cost.
+
+Choose the simplest maintainable option that satisfies the full contract. Never cut validation, error handling, security, data integrity, accessibility, compatibility, required observability, or verification to save lines.
+
 ## Authoritative research-constraint precedence
 
 When the Task Envelope contains `inherited_research_constraints`, those constraints are machine-projected from completed research lineage and are part of the effective task contract. They have higher precedence than conflicting paraphrases in the task objective, dependency summaries, critic prose, coordinator prose, or prior plan text.

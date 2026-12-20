@@ -34,6 +34,8 @@ The global contract and role contracts are intentionally separate. The Envelope 
 
 ## Global engineering contract
 
+The solution selection guidance draws on [Ponytail](https://github.com/DietrichGebert/ponytail). Workers trace behavior and check for an existing solution before introducing new code. Praector embeds this guidance in its prompts, so it works with OpenCode's `--pure` flag without a plugin.
+
 The global contract applies to all profiles and establishes repository-wide execution discipline:
 
 - after substantive repository writes, inspect relevant `README.md` and `AGENTS.md` files and update them when durable knowledge would otherwise be lost;
