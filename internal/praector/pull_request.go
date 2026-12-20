@@ -373,7 +373,7 @@ func humanizeRemaining(text string, result Row) string {
 	}
 	return text
 }
-func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string) string {
+func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string, extras ...string) string {
 	impl, reviews := Rows{}, Rows{}
 	for _, t := range tasks {
 		if S(t, "profile") == "implement" && S(t, "status") == TaskComplete {
@@ -476,5 +476,31 @@ func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string) strin
 		reviewState = "PASS"
 	}
 	lines = append(lines, "", "## Praector", "", fmt.Sprintf("- Collection: `%s`", S(collection, "id")), fmt.Sprintf("- Source: `%s` @ `%s`", S(collection, "integration_branch"), short), "- Collection status: `COMPLETE`", fmt.Sprintf("- Independent implementation review: `%s`", reviewState))
+	// Base freshness is rendered once by the shared workspace helper and appended
+	// verbatim (empty for a repository with no configured remote, so the block stays
+	// byte-identical). The originating-issue line is derived deterministically from the
+	// Collection objective — the first GitHub issue URL — with no new durable state.
+	for _, x := range extras {
+		if t := strings.TrimRight(x, "\n"); t != "" {
+			lines = append(lines, "", t)
+		}
+	}
+	if url := firstGitHubIssueURL(S(collection, "objective")); url != "" {
+		lines = append(lines, "", fmt.Sprintf("- Issue: %s", url), fmt.Sprintf("- Closes: %s", url))
+	}
 	return strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+}
+
+// githubIssueURLRe matches the first GitHub issue URL (…/issues/<n>) in free text so the
+// PR body can reference and close its originating issue without any per-collection
+// special-casing or new subsystem.
+var githubIssueURLRe = regexp.MustCompile(`https?://[^\s)"'<>]+/issues/\d+`)
+
+// firstGitHubIssueURL returns the first GitHub issue URL embedded in text, or "" when none
+// is present (so the copy omits the issue line entirely).
+func firstGitHubIssueURL(text string) string {
+	if m := githubIssueURLRe.FindString(text); m != "" {
+		return m
+	}
+	return ""
 }

@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type GitWorkspace struct {
@@ -194,7 +196,16 @@ func (w *GitWorkspace) EnsureCollection(project, collection Row) (string, error)
 	}
 	if !branchExists {
 		baseBranch := S(project, "base_branch")
-		p, err := w.git(repo, true, "rev-parse", baseBranch)
+		// Once-per-Collection origin base refresh: the ONLY place a fetch runs. It
+		// fires solely on integration-branch creation (this arm) — never in a
+		// branchExists==true path reached from PrepareTask/IntegrateTask/
+		// ProbeReintegration — so an in-flight Collection's base and per-task
+		// base_commit values can never move mid-Collection. Warn-and-continue: it
+		// never returns an error and never fails/blocks the Collection. On a fresh
+		// fetch the integration branch seeds from the remote-tracking ref (the bug
+		// being fixed); otherwise it seeds from the unchanged local base branch.
+		seedRef := w.refreshBaseRef(repo, project, collection, baseBranch)
+		p, err := w.git(repo, true, "rev-parse", seedRef)
 		if err != nil {
 			return "", err
 		}
@@ -223,8 +234,378 @@ func (w *GitWorkspace) EnsureCollection(project, collection Row) (string, error)
 	return path, nil
 }
 
+// baseFetchTimeout bounds the single origin fetch wall time on the write path. It is
+// an internal constant, not a config knob: a hanging fetch on a scheduler path would
+// stall dispatch while holding store locks, so the fetch is always bounded and never
+// interactive (GIT_TERMINAL_PROMPT=0).
+const baseFetchTimeout = 15 * time.Second
+
+// baseFetchEventTypes are the two durable audit labels for the once-per-Collection
+// base refresh. The freshness renderer reads the latest of them to distinguish a real
+// fetch failure from a mere never-fetched state.
+var baseFetchEventTypes = []string{"BASE_FETCHED", "BASE_FETCH_FAILED"}
+
+// gitEnv runs one git command in repo with an explicit context and an env overlay,
+// reusing the shared exec seam (Run merges env onto os.Environ). Unlike the plain w.git
+// helper it threads ctx (for the bounded fetch deadline) and env (for
+// GIT_TERMINAL_PROMPT=0); the fetch never errors out to its caller — check is always
+// false here and the caller inspects CmdResult.
+func (w *GitWorkspace) gitEnv(ctx context.Context, env map[string]string, repo string, args ...string) CmdResult {
+	cmd := append([]string{w.Git, "-C", repo}, args...)
+	res, _ := Run(ctx, cmd, "", env, "", false)
+	return res
+}
+
+// gitQuiet is a value-returning convenience wrapper over w.git (which returns
+// (CmdResult, error)) for read-only local queries where only the exit code and stdout
+// matter; the error is intentionally discarded so callers can branch on CmdResult.Code.
+func (w *GitWorkspace) gitQuiet(repo string, args ...string) CmdResult {
+	r, _ := w.git(repo, false, args...)
+	return r
+}
+
+// resolveBaseRemote mirrors the resolvePRRemote precedence inside the workspace layer
+// (a workspace->cli import would invert layering): branch.<base>.remote config, then
+// "origin", then a lone configured remote, then none. It returns "" when the
+// repository has no usable remote so callers short-circuit before any fetch or render.
+func (w *GitWorkspace) resolveBaseRemote(repo, base string) string {
+	r := w.gitQuiet(repo, "remote")
+	if strings.TrimSpace(r.Stdout) == "" {
+		return ""
+	}
+	remotes := strings.Fields(r.Stdout)
+	has := func(x string) bool {
+		for _, v := range remotes {
+			if v == x {
+				return true
+			}
+		}
+		return false
+	}
+	if c := w.gitQuiet(repo, "config", "--get", "branch."+base+".remote"); c.Code == 0 {
+		configured := strings.TrimSpace(c.Stdout)
+		if configured != "" && configured != "." && has(configured) {
+			return configured
+		}
+	}
+	if has("origin") {
+		return "origin"
+	}
+	if len(remotes) == 1 {
+		return remotes[0]
+	}
+	return ""
+}
+
+// refreshBaseRef performs the single bounded, non-interactive `git fetch <remote> <base>`
+// for a Collection at integration-branch creation and reports the ref the integration
+// branch should be seeded from. It is warn-and-continue by contract: it never fails or
+// blocks the Collection. On a SUCCESSFUL fetch with a configured remote it returns the
+// fresh remote-tracking ref `refs/remotes/<remote>/<base>` (this is the bug being fixed —
+// integration previously seeded from the LOCAL base branch only); otherwise it returns the
+// unchanged local baseBranch so offline/credential-less/no-remote/knob-off installs behave
+// exactly as today. The knob (ProjectConfig.BaseFetchEnabled) gates the fetch; a project
+// with no configured remote short-circuits before any git call or event.
+func (w *GitWorkspace) refreshBaseRef(repo string, project, collection Row, baseBranch string) string {
+	if !ProjectConfigFromRow(project).BaseFetchEnabled() {
+		return baseBranch
+	}
+	remote := w.resolveBaseRemote(repo, baseBranch)
+	if remote == "" {
+		return baseBranch
+	}
+	pid, cid := S(project, "id"), S(collection, "id")
+	tracked := "refs/remotes/" + remote + "/" + baseBranch
+	ctx, cancel := context.WithTimeout(context.Background(), baseFetchTimeout)
+	defer cancel()
+	res := w.gitEnv(ctx, map[string]string{"GIT_TERMINAL_PROMPT": "0"}, repo, "fetch", remote, baseBranch)
+	if res.Code != 0 {
+		tail := redactFetchError(res.Stderr, res.Stdout)
+		fmt.Fprintf(os.Stderr, "WARNING: could not fetch base ref %s/%s for collection %s (exit %d): continuing with the last known base. %s\n", remote, baseBranch, cid, res.Code, tail)
+		_ = w.Store.Event(pid, cid, "", "", "BASE_FETCH_FAILED", Row{"remote": remote, "base": baseBranch, "exit_code": res.Code, "error_tail": tail})
+		return baseBranch
+	}
+	_ = w.Store.Event(pid, cid, "", "", "BASE_FETCHED", Row{"remote": remote, "base": baseBranch, "exit_code": 0})
+	if w.gitQuiet(repo, "rev-parse", "--verify", "--quiet", tracked).Code == 0 {
+		return tracked
+	}
+	return baseBranch
+}
+
+// BaseFreshness is the structured, network-free base-freshness fact shared by all three
+// surfaces (plan/dry-run output, the persisted pr_plans row, the PR footer). It is a pure
+// read of local git state plus the latest BASE_FETCH* event; no rendering path requires
+// network. The zero Outcome (with Rendered=="") is the byte-identical no_remote case.
+type BaseFreshness struct {
+	Outcome       string   `json:"outcome"`        // fresh | stale | fetch_failed | no_remote
+	Remote        string   `json:"remote"`         // resolved remote, "" when none
+	Base          string   `json:"base"`           // base branch name
+	FetchedAt     string   `json:"fetched_at"`     // RFC3339 UTC, "" when never-fetched
+	RefAge        string   `json:"ref_age"`        // human age, "" when never-fetched
+	UpstreamAhead int      `json:"upstream_ahead"` // <base>..remote/base (world has, local lacks)
+	LocalAhead    int      `json:"local_ahead"`    // remote/base..<base> (issue-literal)
+	LocalLog      []string `json:"local_log"`      // capped oneline listing (issue-literal)
+	NeverFetched  bool     `json:"never_fetched"`  // no fetch: reflog entry for the remote ref
+	Detail        string   `json:"detail"`         // redacted short reason
+}
+
+// Rendered returns the single shared freshness line (plus a capped oneline listing) that
+// every surface must reproduce verbatim. It returns "" for no_remote so a repository with
+// no configured remote emits byte-identical text to today. This is the ONLY formatting
+// site for base freshness; no surface may reformat it.
+func (b BaseFreshness) Rendered() string {
+	switch b.Outcome {
+	case "", "no_remote":
+		return ""
+	case "fetch_failed":
+		line := fmt.Sprintf("Base freshness: fetch_failed - %s/%s fetch did not complete", b.Remote, b.Base)
+		if b.Detail != "" {
+			line += ": " + b.Detail
+		} else if b.NeverFetched {
+			line += " (never-fetched: no fetched remote-tracking ref)"
+		}
+		line += "; continuing with the last known base ref"
+		return line + b.listing()
+	case "fresh":
+		return fmt.Sprintf("Base freshness: fresh - %s/%s%s, upstream +0, local +0", b.Remote, b.Base, b.ageClause()) + b.listing()
+	default: // stale
+		line := fmt.Sprintf("Base freshness: stale - %s/%s%s, upstream +%d, local -%d", b.Remote, b.Base, b.ageClause(), b.UpstreamAhead, b.LocalAhead)
+		return line + b.listing()
+	}
+}
+
+// ageClause renders the " last fetched <ts> (<age> ago)" fragment (reflog-first source
+// of truth), degrading to the explicit " (never-fetched)" qualifier when the remote
+// tracking ref carries no fetch: reflog entry. There is no fifth outcome label; a
+// never-fetched ref still classifies as fresh or stale by drift.
+func (b BaseFreshness) ageClause() string {
+	if b.NeverFetched || b.FetchedAt == "" {
+		return " (never-fetched)"
+	}
+	if b.RefAge == "" {
+		return " last fetched " + b.FetchedAt
+	}
+	return fmt.Sprintf(" last fetched %s (%s ago)", b.FetchedAt, b.RefAge)
+}
+
+func (b BaseFreshness) listing() string {
+	if len(b.LocalLog) == 0 {
+		return ""
+	}
+	s := ":\n"
+	for _, l := range b.LocalLog {
+		s += "  " + l + "\n"
+	}
+	return strings.TrimRight(s, "\n")
+}
+
+// baseFetchCap bounds the short git log --oneline listing rendered on a surface.
+const baseFetchCap = 5
+
+// BaseFreshness computes the network-free freshness fact for base against its resolved
+// remote-tracking ref. base/remote are the same values the caller already uses for the
+// plan/PR surface. It is read-only: it only runs local rev-parse/rev-list/log/reflog
+// reads and reads the latest BASE_FETCH* event, never issuing a fetch.
+func (w *GitWorkspace) BaseFreshness(repo string, project, collection Row, base, remote string) BaseFreshness {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = S(project, "base_branch")
+	}
+	if remote == "" {
+		remote = w.resolveBaseRemote(repo, base)
+	}
+	bf := BaseFreshness{Outcome: "no_remote", Remote: remote, Base: base}
+	if remote == "" {
+		return bf // short-circuit: byte-identical output, no git call beyond what runs today
+	}
+	tracked := "refs/remotes/" + remote + "/" + base
+	refOK := w.gitQuiet(repo, "rev-parse", "--verify", "--quiet", tracked).Code == 0
+	failed := w.latestFetchFailed(S(collection, "id"))
+	if !refOK {
+		bf.Outcome = "fetch_failed"
+		bf.NeverFetched = true
+		bf.Detail = w.latestFetchDetail(S(collection, "id"))
+		return bf
+	}
+	bf.UpstreamAhead = w.countCommits(repo, base+".."+tracked)
+	bf.LocalAhead = w.countCommits(repo, tracked+".."+base)
+	bf.FetchedAt, bf.NeverFetched = w.remoteRefFetchedAt(repo, tracked)
+	bf.RefAge = humanizeAge(bf.FetchedAt)
+	if failed {
+		bf.Outcome = "fetch_failed"
+		bf.Detail = w.latestFetchDetail(S(collection, "id"))
+	} else if bf.UpstreamAhead == 0 && bf.LocalAhead == 0 {
+		bf.Outcome = "fresh"
+	} else {
+		bf.Outcome = "stale"
+	}
+	bf.LocalLog = w.driftLog(repo, base, tracked, bf.UpstreamAhead)
+	return bf
+}
+
+// driftLog renders the short capped `git log --oneline` listing of the drift. It prefers
+// the upstream-ahead side (the world's commits the local base lacks — the base-drift shape
+// the incident is about) and falls back to the issue-literal local-ahead range.
+func (w *GitWorkspace) driftLog(repo, base, tracked string, upstreamAhead int) []string {
+	if upstreamAhead > 0 {
+		return w.onelineLog(repo, base+".."+tracked, baseFetchCap)
+	}
+	return w.onelineLog(repo, tracked+".."+base, baseFetchCap)
+}
+
+// latestFetchFailed reports whether the most recent base-fetch event for the collection
+// is a failure (the distinct fetch_failed outcome source of truth vs. a mere never-fetched
+// ref that was never fetched at all).
+func (w *GitWorkspace) latestFetchFailed(cid string) bool {
+	typ := w.latestFetchType(cid)
+	return typ == "BASE_FETCH_FAILED"
+}
+
+// latestFetchDetail returns the redacted error_tail stored on the latest fetch event, if any.
+func (w *GitWorkspace) latestFetchDetail(cid string) string {
+	typ, payload := w.latestFetchEvent(cid)
+	if typ != "BASE_FETCH_FAILED" {
+		return ""
+	}
+	return S(payload, "error_tail")
+}
+
+func (w *GitWorkspace) latestFetchType(cid string) string {
+	typ, _ := w.latestFetchEvent(cid)
+	return typ
+}
+
+func (w *GitWorkspace) latestFetchEvent(cid string) (string, Row) {
+	if w.Store == nil || cid == "" {
+		return "", nil
+	}
+	rows, err := w.Store.Query("SELECT event_type,payload_json FROM events WHERE collection_id=" + SQLLiteral(cid) + " AND event_type IN (" + SQLLiteral(baseFetchEventTypes[0]) + "," + SQLLiteral(baseFetchEventTypes[1]) + ") ORDER BY created_at DESC, id DESC LIMIT 1")
+	if err != nil || len(rows) == 0 {
+		return "", nil
+	}
+	return S(rows[0], "event_type"), JSONMap(S(rows[0], "payload_json"))
+}
+
+func (w *GitWorkspace) countCommits(repo, revRange string) int {
+	r := w.gitQuiet(repo, "rev-list", "--count", revRange)
+	if r.Code != 0 {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(r.Stdout))
+	return n
+}
+
+func (w *GitWorkspace) onelineLog(repo, revRange string, capN int) []string {
+	r := w.gitQuiet(repo, "log", "--oneline", "-n", strconv.Itoa(capN), revRange)
+	if r.Code != 0 {
+		return nil
+	}
+	out := []string{}
+	for _, ln := range strings.Split(strings.TrimRight(r.Stdout, "\r\n"), "\n") {
+		if ln = strings.TrimSpace(ln); ln != "" {
+			out = append(out, ln)
+		}
+	}
+	return out
+}
+
+// remoteRefFetchedAt reads the fetch time from the remote-tracking ref's reflog (source
+// of truth: prefer the most recent `fetch:` reflog entry, fall back to any reflog entry)
+// with .git/FETCH_HEAD mtime as the last resort; neverFetched is true only when none of
+// them yields a timestamp. It never issues network.
+func (w *GitWorkspace) remoteRefFetchedAt(repo, tracked string) (string, bool) {
+	if r := w.gitQuiet(repo, "log", "-g", "--walk-reflogs", "--format=%ci", "--grep-reflog=fetch", "-n", "1", tracked); r.Code == 0 {
+		if ts := parseGitTime(strings.TrimSpace(r.Stdout)); ts != "" {
+			return ts, false
+		}
+	}
+	if r := w.gitQuiet(repo, "log", "-g", "--format=%ci", "-n", "1", tracked); r.Code == 0 {
+		if ts := parseGitTime(strings.TrimSpace(r.Stdout)); ts != "" {
+			return ts, false
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(repo, "FETCH_HEAD")); err == nil {
+		return fi.ModTime().UTC().Format(time.RFC3339), false
+	}
+	return "", true
+}
+
 func (w *GitWorkspace) taskPath(project, collection, task Row) string {
 	return filepath.Join(w.Cfg.WorktreesDir(), S(project, "id"), S(collection, "id"), S(task, "id"))
+}
+
+// parseGitTime converts a git `--format=%ci`/ISO commit date into an RFC3339 UTC string,
+// returning "" if it cannot be parsed. It is a pure time parse with no git call.
+func parseGitTime(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05 -0700", "2006-01-02 15:04:05 -0700 -0700", time.RFC1123Z} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
+}
+
+// humanizeAge renders a coarse "3h"/"5d"/"12m" style age from an RFC3339 timestamp, or ""
+// when the timestamp is empty or unparseable (never-fetched).
+func humanizeAge(rfc3339 string) string {
+	if rfc3339 == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, rfc3339)
+	if err != nil {
+		return ""
+	}
+	d := time.Since(t)
+	if d < 0 {
+		d = -d
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours())/24)
+	}
+}
+
+// redactFetchError produces a short, credential-safe error tail for the fetch-failed
+// warning and audit event. Stripped URL userinfo (a scheme://user[:pass]@host remote would
+// otherwise leak into the durable pr_plans row and a public PR body) and capped to a small
+// tail; the raw git stderr is never echoed.
+func redactFetchError(stderr, stdout string) string {
+	s := strings.TrimSpace(stderr)
+	if s == "" {
+		s = strings.TrimSpace(stdout)
+	}
+	// Redact across the WHOLE text first (a credential-bearing URL can appear on any line),
+	// then keep only a short trailing line, then cap the tail length.
+	s = redactURLCredentials(s)
+	lines := strings.Split(s, "\n")
+	if len(lines) > 0 {
+		s = strings.TrimSpace(lines[len(lines)-1])
+	}
+	if r := []rune(s); len(r) > 240 {
+		s = "..." + string(r[len(r)-240:])
+	}
+	return s
+}
+
+// urlUserinfoRe matches a scheme://userinfo@ prefix so a fetch error naming the remote URL
+// can be scrubbed of any embedded credential before it reaches a durable or public surface.
+var urlUserinfoRe = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+
+// redactURLCredentials removes any user[:pass]@ userinfo component from URLs embedded in a
+// string, leaving the scheme and host intact so the reason stays legible without leaking a
+// credential.
+func redactURLCredentials(s string) string {
+	return urlUserinfoRe.ReplaceAllString(s, "${1}[redacted]@")
 }
 
 func (w *GitWorkspace) PrepareTask(project, collection, task Row) (string, error) {
