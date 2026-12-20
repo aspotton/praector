@@ -30,7 +30,7 @@ Each Collection owns an integration branch:
 praector/collections/<collection-id-lowercase>
 ```
 
-It is created from the Project's configured base branch when the Collection workspace is first prepared.
+It is created from the Project's configured base branch when the Collection workspace is first prepared. When the project has a reachable remote (and the `base_fetch` capability is enabled — default on, overridable via `PRAECTOR_BASE_FETCH`), this single preparation first runs one bounded, non-interactive `git fetch <remote> <base>` through the workspace layer and then seeds the integration branch from the freshly updated `refs/remotes/<remote>/<base>` instead of the possibly-stale local base branch. This fetch is the only one that ever runs for the Collection: it fires only in the integration-branch-creation path, so once the branch exists an in-flight Collection's base and each Task's durable `base_commit` can never move. A fetch failure warns and continues from the last-known base ref; it never fails or blocks the Collection, and a project with no configured remote is byte-identical to the pre-fetch behavior. See **Base freshness (origin fetch at Collection start)** in `docs/OPERATIONS.md`.
 
 Physical integration worktree:
 

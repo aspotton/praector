@@ -949,7 +949,13 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 	if title == "" {
 		title = DefaultPullRequestTitle(c, tasks)
 	}
-	body := BuildPullRequestBody(c, tasks, S(plan, "source_commit"))
+	// Base freshness is computed once, network-free, from the same base/remote the plan
+	// already resolved, and rendered by the ONE shared workspace helper. It feeds the
+	// printed body / PR footer (via BuildPullRequestBody) and the persisted gate_verdicts
+	// row verbatim; a no-remote repository renders empty text and stores nothing new, so
+	// its emitted output stays byte-identical to today.
+	fresh := w.BaseFreshness(repo, project, c, base, remote)
+	body := BuildPullRequestBody(c, tasks, S(plan, "source_commit"), fresh.Rendered())
 	planID := ""
 	if in.Persist {
 		// gate_verdicts is an informational snapshot only (DEC-b3761f3902); the
@@ -959,6 +965,12 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 			gv["review_pass"] = pass
 			gv["head_matches"] = headMatches
 			gv["implementations_missing_passing_review"] = missing
+		}
+		// Persist the freshness ONLY when a remote is configured; a no-remote collection
+		// keeps a byte-identical pr_plans row (AC3). Freshness rides in the existing
+		// gate_verdicts JSON column — pr_plans may not gain a column (schema floor).
+		if fresh.Outcome != "" && fresh.Outcome != "no_remote" {
+			gv["base_freshness"] = Row{"outcome": fresh.Outcome, "remote": fresh.Remote, "base": fresh.Base, "fetched_at": fresh.FetchedAt, "ref_age": fresh.RefAge, "upstream_ahead": fresh.UpstreamAhead, "local_ahead": fresh.LocalAhead, "detail": redactURLCredentials(fresh.Detail)}
 		}
 		rec, pe := s.store.RecordPRPlan(PRPlanRecord{
 			ProjectID: S(project, "id"), CollectionID: S(c, "id"), HeadSHA: S(plan, "source_commit"),

@@ -6,6 +6,39 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Added a **once-per-Collection origin base refresh** so a Collection is never silently
+  planned or delivered against a stale base (resolves issue #10). When a Collection's
+  integration branch is **first created**, `GitWorkspace.EnsureCollection`'s
+  `branchExists == false` arm now runs one bounded, non-interactive
+  `git fetch <remote> <base>` through the Git workspace layer (`GIT_TERMINAL_PROMPT=0`,
+  a 15s internal deadline, the remote resolved with `resolvePRRemote` precedence) and — on a
+  successful fetch — seeds the integration branch from the freshly updated
+  `refs/remotes/<remote>/<base>` rather than the local base branch (the bug being fixed). The
+  fetch is the **only** site and never re-runs, so an in-flight Collection's base and per-task
+  `base_commit` values cannot move mid-Collection. Base freshness is surfaced with **one shared,
+  network-free renderer** across the three delivery-decision surfaces (the `collection pr` /
+  `--dry-run` output and the PR body footer via `BuildPullRequestBody`, and the persisted
+  `pr_plans` row via the existing `gate_verdicts` JSON — no schema column added), rendering the
+  fetched-at/ref age plus **both** drift directions (upstream-ahead `rev-list` and the
+  issue-literal local-ahead `log --oneline`) with a short capped listing, across four distinct
+  outcomes: `fresh`, `stale` (with a `never-fetched` qualifier for an un-reflogged remote ref),
+  `fetch_failed`, and `no_remote`. A fetch failure is **warn-and-continue**: it prints a loud
+  `WARNING:` to stderr and records a durable, credential-redacted `BASE_FETCHED` /
+  `BASE_FETCH_FAILED` event (via `Store.Event`, no schema change) but keeps the last known base
+  and never fails or blocks the Collection. The feature is gated by **exactly one** project
+  knob, `[capabilities] base_fetch` (default on) with a single `PRAECTOR_BASE_FETCH` env override
+  in the `PRAECTOR_MCP_ALLOW_EXTERNAL` env-wins posture, and a project with **no configured
+  remote** is byte-identical to before (no fetch, no event, no added text). The PR body now also
+  derives a deterministic `Issue:`/`Closes:` line from the Collection objective. Delivery-side
+  semantics (head attestation, consume-once, FindForHead-first, verbatim body reuse) are
+  untouched, no new CLI command or flag was added (so `serviceOps`/`commandHelp` CLI↔MCP parity
+  holds by construction), and no refspec/`--force`/ref-rewrite/tracking-config, merge verb, or
+  force-push is introduced. Covered by network-free tests (local-bare-remote fresh integration
+  advanced out of band via plumbing, per-outcome rendering for the plan record and PR footer, a
+  byte-identical no-remote control, and a fetch-failure warn-and-continue path asserting the
+  Collection is neither FAILED nor BLOCKED) plus the `docs/OPERATIONS.md` **Base freshness**
+  section and this entry.
+
 ## [0.4.0] - 2026-12-20
 
 - Fixed an **advertised-but-inert argument** on the MCP `praector_collection_pr_deliver` tool so the MCP and CLI surfaces agree (`internal/praector/mcp_server.go`, `internal/praector/pr_plan_deliver_test.go`, the `$praector` skill `tool-catalog.md`). The deliver tool's schema advertised `{plan_id, reason, open}` but its handler parsed an untagged `struct{ PlanID, Reason string }` and omitted `Open` at the `CollectionPRDeliverInput` call site: because Go's `encoding/json` folds case but **never** ignores the underscore, the required `plan_id` key silently bound to an empty string (so MCP delivery failed on "no such PR plan" before reaching any logic), and the already-honored `open` flag (the service runs `provider.Open` exactly like the CLI's `--open`, which works) was discarded over MCP. The arg struct now carries the explicit `json:"plan_id"`/`json:"reason"`/`json:"open"` tags (mirroring the only correct precedent, the `init` tool) and threads `Open` into the existing, unchanged service path — **argument plumbing only**: no bearer/token gate, gate order, merge, remote-branch-deletion, `accept`, `PullRequestProvider` interface, or config knob is touched, and the service/CLI files are byte-unchanged. Pinned by a genuinely can-fail test that drives the tool **through the real `mcpBridge`** (`CallTool`, privileged) against a recording `PullRequestProvider` and asserts `provider.Open` ran for `open=true` and did not run when `open` is absent (a service-input-only test could not prove the MCP-accepted argument is live), and the tool-catalog line was reconciled to `{plan_id, reason?, open?}` to match the schema and the already-`--open`-documented CLI usage. The sibling multi-word binding class (`task_request.depends_on`, `collection_cleanup.delete_branches`) shares the same root cause but is **deliberately deferred** to durable follow-on (recorded in collection memory), not fixed here.
