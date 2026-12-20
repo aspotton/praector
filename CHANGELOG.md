@@ -11,33 +11,50 @@ All notable changes to Praector are recorded here. README and focused documentat
   integration branch is **first created**, `GitWorkspace.EnsureCollection`'s
   `branchExists == false` arm now runs one bounded, non-interactive
   `git fetch <remote> <base>` through the Git workspace layer (`GIT_TERMINAL_PROMPT=0`,
-  a 15s internal deadline, the remote resolved with `resolvePRRemote` precedence) and — on a
+  a 15s internal deadline, the remote resolved with the shared precedence ladder) and — on a
   successful fetch — seeds the integration branch from the freshly updated
   `refs/remotes/<remote>/<base>` rather than the local base branch (the bug being fixed). The
   fetch is the **only** site and never re-runs, so an in-flight Collection's base and per-task
   `base_commit` values cannot move mid-Collection. Base freshness is surfaced with **one shared,
-  network-free renderer** across the three delivery-decision surfaces (the `collection pr` /
-  `--dry-run` output and the PR body footer via `BuildPullRequestBody`, and the persisted
-  `pr_plans` row via the existing `gate_verdicts` JSON — no schema column added), rendering the
+  network-free renderer**, computed exactly once per operation, across the four merge/delivery-decision
+  surfaces (the `collection pr` / `--dry-run` output and the PR body footer via `BuildPullRequestBody`,
+  the persisted `pr_plans` row via the existing `gate_verdicts` JSON — no schema column added —
+  and the `collection accept` output from **both** the CLI and the MCP accept tool, where it is
+  reporting-only and never changes the ff-only/no-ff computation or blocks), rendering the
   fetched-at/ref age plus **both** drift directions (upstream-ahead `rev-list` and the
   issue-literal local-ahead `log --oneline`) with a short capped listing, across four distinct
   outcomes: `fresh`, `stale` (with a `never-fetched` qualifier for an un-reflogged remote ref),
   `fetch_failed`, and `no_remote`. A fetch failure is **warn-and-continue**: it prints a loud
   `WARNING:` to stderr and records a durable, credential-redacted `BASE_FETCHED` /
   `BASE_FETCH_FAILED` event (via `Store.Event`, no schema change) but keeps the last known base
-  and never fails or blocks the Collection. The feature is gated by **exactly one** project
+  and never fails or blocks the Collection. A configured-remote base for which **no fetch was
+  ever issued** (no `BASE_FETCH*` event, e.g. the knob resolved off or a remote never fetched)
+  keeps the persisted `fetch_failed` outcome label but renders a truthful "fetch not attempted"
+  line that claims neither a completed nor a failed fetch (the four persisted labels stay unchanged).
+  The feature is gated by **exactly one** project
   knob, `[capabilities] base_fetch` (default on) with a single `PRAECTOR_BASE_FETCH` env override
   in the `PRAECTOR_MCP_ALLOW_EXTERNAL` env-wins posture, and a project with **no configured
   remote** is byte-identical to before (no fetch, no event, no added text). The PR body now also
-  derives a deterministic `Issue:`/`Closes:` line from the Collection objective. Delivery-side
-  semantics (head attestation, consume-once, FindForHead-first, verbatim body reuse) are
+  derives a deterministic `Issue:`/`Closes:` line from the Collection objective, but **closes only
+  when exactly one distinct `github.com` issue appears** (a repeated URL still counts as one); a
+  multi-issue objective lists every distinct issue with **no** closing keyword and an explicit
+  no-auto-close note, non-`github.com` `/issues/N` URLs are neither referenced nor closed, and
+  trailing sentence punctuation is stripped from a matched link. Internally, the events read for
+  the renderer now routes through one dedicated public store accessor (`Store.LatestEventByTypes`,
+  on the public locked-`Query` path with the exact `created_at DESC, id DESC LIMIT 1` selection
+  preserved; `Store.ListEvents` and its callers unchanged) rather than hand-built SQL in the Git
+  layer, and the remote-precedence ladder is collapsed into one shared resolver used by both the PR
+  and base-fetch call sites (the base path fails soft where the PR path returns its error strings).
+  Delivery-side semantics (head attestation, consume-once, FindForHead-first, verbatim body reuse) are
   untouched, no new CLI command or flag was added (so `serviceOps`/`commandHelp` CLI↔MCP parity
   holds by construction), and no refspec/`--force`/ref-rewrite/tracking-config, merge verb, or
   force-push is introduced. Covered by network-free tests (local-bare-remote fresh integration
   advanced out of band via plumbing, per-outcome rendering for the plan record and PR footer, a
-  byte-identical no-remote control, and a fetch-failure warn-and-continue path asserting the
+  `GetPRPlan` per-outcome read-back asserting the persisted body/footer equal the dry-run print,
+  a byte-identical no-remote accept/plan control, a three-way distinct never-attempted/failed/no-remote
+  render, a remote-resolver agreement test, and a fetch-failure warn-and-continue path asserting the
   Collection is neither FAILED nor BLOCKED) plus the `docs/OPERATIONS.md` **Base freshness**
-  section and this entry.
+  section, the `docs/WORKSPACES.md` PR-copy note, and this entry.
 
 ## [0.4.0] - 2026-12-20
 

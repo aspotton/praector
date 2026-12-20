@@ -205,6 +205,8 @@ praector collection pr COL-...
 
 The plan step requires the same acceptance-grade `COMPLETE` state as `collection accept` and persists a `pr_plans` row; the separate [`collection pr deliver`](CLI.md#pull-request-delivery) step pushes the Collection integration branch and creates or reuses a GitHub PR whose head is that branch (FindForHead-first, so retries update the existing open PR). Individual `praector/tasks/...` branches are implementation details and are not the PR boundary.
 
+The deterministic PR body derives its originating-issue reference from the Collection objective. It emits a single `Closes` closing keyword only when exactly one **distinct** `github.com` issue is referenced (a repeated identical URL still counts as one); when several distinct issues appear it lists them all with **no** closing keyword and an explicit "none are auto-closed" note, so merging the PR can never silently close an unrelated issue. Non-`github.com` `/issues/N` URLs are neither referenced nor closed, and trailing sentence punctuation is stripped from any matched link. The base-freshness line rendered into the body is the same one shown on the `collection pr`/`--dry-run` output, the persisted `pr_plans` row, and the `collection accept` output (see **Base freshness** in `docs/OPERATIONS.md`).
+
 PR delivery does not merge or accept the Collection. It records delivery metadata in Dolt while the Collection remains `COMPLETE`. If human review requests a change, use:
 
 ```bash
