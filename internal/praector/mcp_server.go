@@ -320,9 +320,13 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 	"collection cleanup": {toolName: "praector_collection_cleanup", privileged: true, desc: "Remove completed collection/task worktrees (requires COMPLETE + accepted, or force).",
 		schema: objectSchema(map[string]any{"collection": stringProp, "delete_branches": boolProp, "force": boolProp}, "collection"),
 		call: func(s *Service, raw json.RawMessage) (string, error) {
+			// delete_branches is explicitly tagged (the deliver/init tools above are
+			// the precedent) because Go's encoding/json folds field-name case but never
+			// ignores the underscore, so an untagged DeleteBranches silently fails to
+			// bind the advertised "delete_branches" key and the flag would be dropped.
 			var a struct {
 				Collection     string
-				DeleteBranches bool
+				DeleteBranches bool `json:"delete_branches"`
 				Force          bool
 			}
 			if err := bindArgs(raw, &a); err != nil {
@@ -332,7 +336,14 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 			if e != nil {
 				return "", e
 			}
-			return fmt.Sprintf("Cleaned worktrees: %d, branches: %d", len(out.Worktrees), len(out.Branches)), nil
+			line := fmt.Sprintf("Cleaned worktrees: %d, branches: %d", len(out.Worktrees), len(out.Branches))
+			// Append the honest skip report after the byte-stable prefix, so existing
+			// parsers of "Cleaned worktrees: %d, branches: %d" keep working. Absence of a
+			// deletion request yields no skipped rows and so no appended line.
+			if extra := CleanupSkipSummary(out.Skipped); extra != "" {
+				line += "\n" + extra
+			}
+			return line, nil
 		}},
 
 	// --- profile ---
@@ -453,7 +464,10 @@ var mcpSurface = map[string]mcpSurfaceEntry{
 			var a struct {
 				Caller, Profile, Title, Objective, Reason, Workspace string
 				Blocking                                             bool
-				DependsOn                                            []string
+				// depends_on is explicitly tagged (see the deliver tool above) because Go
+				// folds field-name case but never ignores the underscore, so an untagged
+				// DependsOn silently drops the advertised "depends_on" keys.
+				DependsOn []string `json:"depends_on"`
 			}
 			if err := bindArgs(raw, &a); err != nil {
 				return "", err

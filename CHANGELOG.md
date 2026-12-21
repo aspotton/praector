@@ -15,7 +15,27 @@ All notable changes to Praector are recorded here. README and focused documentat
   value including the empty string, is left byte-identical and never overwritten or cleared.
   This is config-independent insurance; the complete deployment-side remedy remains giving the
   container a real init (e.g. Compose `init: true`), since on the bundled Dolt 2.8.x
-  `metrics.disabled` alone does not stop the fork. No new command, flag, knob, or MCP surface.
+   `metrics.disabled` alone does not stop the fork. No new command, flag, knob, or MCP surface.
+
+- **Fixed** two MCP tools silently discarding their advertised snake_case arguments
+  (resolves issue #8). `praector_collection_cleanup`'s `delete_branches` and
+  `praector_task_request`'s `depends_on` were advertised in their input schemas but bound
+  to **untagged** handler fields. Go's `encoding/json` folds field-name case but never
+  ignores the underscore, so an executed bridge probe confirmed both arguments were dropped
+  entirely (a `delete_branches=true` call reported `branches: 0`, and a `depends_on` request
+  created no dependency edge) — a real behaviour fix, not hardening. Both fields now carry
+  explicit `json:"delete_branches"` / `json:"depends_on"` tags, matching the existing tagged
+  `plan_id`/`root_path` precedent. Two bridge-level regression tests drive the real
+  `mcpBridge.CallTool` and assert the value actually propagates (a merged branch is deleted;
+  a `depends_on` edge is created), and a new catalog-wide source sweep fails CI — naming the
+  offending tool and key — if any underscored schema key ever loses its explicit tag again.
+  Cleanup also becomes honest about declines: when a requested branch is not deleted (not yet
+  merged into the target, or a protected/refused delete), the existing byte-stable
+  `Cleaned worktrees: N, branches: N` output now appends a `Skipped branch deletions: …`
+  line with a reason category on the MCP, `collection accept --cleanup`, and standalone
+  `collection cleanup` paths alike. The merged-branch guard itself is unchanged — no
+  force-delete, and remote branches are never touched — and no new command, flag, tool,
+  resource, or capability is introduced, so CLI↔MCP parity is preserved.
 
 ## [0.4.1] - 2026-12-20
 
