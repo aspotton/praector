@@ -891,6 +891,36 @@ praector collection cleanup COL-... --force
 
 This is not equivalent to accepting the work.
 
+### Reading the cleanup output
+
+When you pass `--delete-branches`, cleanup first prints its byte-stable summary
+(`Cleaned worktrees: N, branches: N` on the MCP surface, and the
+`Cleaned worktrees: N` / `Deleted merged branches: N` lines on the CLI). Because the
+merged-branch guard only deletes a branch that already resolves and is an ancestor of
+the target (the acceptance target, or the project base branch otherwise), a branch that
+is **not** merged is intentionally left in place. When that happens the output appends a
+single line, for example:
+
+```text
+Skipped branch deletions: praector/tasks/col-…/t-… (not merged into target), praector/collections/col-… (protected or refused)
+```
+
+The reason categories are small and explicit: `not merged into target` means the branch
+is not yet an ancestor of the target; `protected or refused` means `git branch -d`
+declined it or the reference could not be resolved. **A zero in the summary, or a listed
+skip, is legitimate** — it means a branch was requested for deletion but kept by the
+safety guard, not that binding failed. If you did not request `--delete-branches`, no
+skip line is printed at all, and `collection cleanup` still prints `Nothing to clean.`
+only when there is genuinely nothing removed and nothing skipped. All three cleanup
+paths — the MCP tool, `collection accept --cleanup`, and standalone `collection
+cleanup` — report skips with identical wording. This path never force-deletes and never
+touches a remote branch.
+
+For the related daemon-deployment caveat, the primary remedy for the container zombie
+process issue remains giving the container a real init (e.g. Compose `init: true`);
+Praector's `DOLT_DISABLE_EVENT_FLUSH` startup helper is only-if-unset insurance and does
+not replace that.
+
 ## Cutting a release
 
 Releasing is an explicit operator action. There is no merge-triggered,

@@ -1459,6 +1459,13 @@ func (w *GitWorkspace) AcceptCollection(project, collection Row, targetBranch st
 func (w *GitWorkspace) CleanupCollection(project, collection Row, deleteBranches bool) (Row, error) {
 	repo := w.RepoRoot(project)
 	removedWT, removedBranches := []any{}, []any{}
+	// skippedBranches is the ONE source of truth for branches the caller asked to
+	// delete (deleteBranches true) but which the merged-branch guard declined. Each
+	// entry is Row{"branch": name, "reason": category} with category in the small
+	// explicit set {"not_merged", "refused"}. When deleteBranches is false the whole
+	// branch block below is skipped, so this stays empty and renders as ABSENCE —
+	// the "none requested" case never prints a line.
+	skippedBranches := []any{}
 	tasks, err := w.Store.ListTasks(S(collection, "id"))
 	if err != nil {
 		return nil, err
@@ -1525,19 +1532,27 @@ func (w *GitWorkspace) CleanupCollection(project, collection Row, deleteBranches
 			if be, err := w.BranchExists(repo, branch); err != nil || !be {
 				return
 			}
+			skip := func(reason string) {
+				skippedBranches = append(skippedBranches, Row{"branch": branch, "reason": reason})
+			}
 			bp, e1 := w.git(repo, true, "rev-parse", branch+"^{commit}")
 			if e1 != nil {
+				skip("refused")
 				return
 			}
 			bs := strings.TrimSpace(bp.Stdout)
 			if bs == "" || tpSHA == "" {
+				skip("refused")
 				return
 			}
 			if ok, e := w.IsAncestor(repo, bs, tpSHA); e != nil || !ok {
+				skip("not_merged")
 				return
 			}
 			if p, _ := w.git(repo, false, "branch", "-d", branch); p.Code == 0 {
 				removedBranches = append(removedBranches, branch)
+			} else {
+				skip("refused")
 			}
 		}
 		// Task branches are freely cleanable: their work is integrated once the
@@ -1563,5 +1578,5 @@ func (w *GitWorkspace) CleanupCollection(project, collection Row, deleteBranches
 			deleteIfMerged(S(collection, "integration_branch"))
 		}
 	}
-	return Row{"worktrees": removedWT, "branches": removedBranches}, nil
+	return Row{"worktrees": removedWT, "branches": removedBranches, "skipped_branches": skippedBranches}, nil
 }

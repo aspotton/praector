@@ -1423,6 +1423,13 @@ func cmdCollectionAccept(args []string) int {
 		fmt.Printf("Cleaned worktrees: %d\n", len(Slice(cl, "worktrees")))
 		if p.bool("delete-branches") {
 			fmt.Printf("Deleted merged branches: %d\n", len(Slice(cl, "branches")))
+			// Append the honest skip report (same shared wording as the MCP and
+			// standalone renderers) after the byte-stable line. A false delete-branches
+			// never reaches here, and a true-but-fully-deleted run has no skipped rows, so
+			// nothing spurious prints.
+			if extra := CleanupSkipSummary(Slice(cl, "skipped_branches")); extra != "" {
+				fmt.Println(extra)
+			}
 		}
 	}
 	return 0
@@ -1449,7 +1456,14 @@ func cmdCollectionCleanup(args []string) int {
 	for _, x := range out.Branches {
 		fmt.Printf("deleted branch %v\n", x)
 	}
-	if len(out.Worktrees) == 0 && len(out.Branches) == 0 {
+	// Append the honest skip report (shared wording with the MCP and accept
+	// renderers). The "Nothing to clean." empty-case is kept byte-identical and must
+	// not gain a skip line: a none-requested run has no skipped rows, so it still
+	// prints only when there is genuinely nothing at all to report.
+	if extra := CleanupSkipSummary(out.Skipped); extra != "" {
+		fmt.Println(extra)
+	}
+	if len(out.Worktrees) == 0 && len(out.Branches) == 0 && len(out.Skipped) == 0 {
 		fmt.Println("Nothing to clean.")
 	}
 	return 0

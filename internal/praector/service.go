@@ -1252,6 +1252,46 @@ type CollectionCleanupInput struct {
 type CollectionCleanupOutput struct {
 	Worktrees []any
 	Branches  []any
+	// Skipped carries branches that deletion was requested for but the
+	// merged-branch guard declined, each a Row{"branch","reason"} from the ONE
+	// CleanupCollection source. It is empty when no deletion was requested, so
+	// renderers surface it as absence rather than a printed line.
+	Skipped []any
+}
+
+// CleanupSkipSummary renders the appended, human-facing skip-reporting line from a
+// CleanupCollection skipped-branches slice. It is the single source of the skip
+// wording shared by every cleanup consumer (MCP render, `collection accept
+// --cleanup`, and standalone `collection cleanup`), so the reasons read identically
+// everywhere. It returns "" when there is nothing to report — including the
+// none-requested case, which carries no skipped rows — so callers append it after
+// their byte-stable existing output and never print a spurious line. The reason
+// categories map to the deleteIfMerged arms in workspace.go: not_merged is the
+// merged-into-target guard, refused is a protected/failed delete. Remote branches
+// are never part of this path, so the wording never mentions them.
+func CleanupSkipSummary(skipped []any) string {
+	if len(skipped) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(skipped))
+	for _, it := range skipped {
+		row, ok := it.(Row)
+		if !ok {
+			continue
+		}
+		label := S(row, "reason")
+		switch label {
+		case "not_merged":
+			label = "not merged into target"
+		case "refused":
+			label = "protected or refused"
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", S(row, "branch"), label))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Skipped branch deletions: " + strings.Join(parts, ", ")
 }
 
 // CollectionCleanup removes completed collection/task worktrees. It enforces the
@@ -1280,7 +1320,7 @@ func (s *Service) CollectionCleanup(ctx context.Context, in CollectionCleanupInp
 	if e != nil {
 		return CollectionCleanupOutput{}, e
 	}
-	return CollectionCleanupOutput{Worktrees: Slice(cl, "worktrees"), Branches: Slice(cl, "branches")}, nil
+	return CollectionCleanupOutput{Worktrees: Slice(cl, "worktrees"), Branches: Slice(cl, "branches"), Skipped: Slice(cl, "skipped_branches")}, nil
 }
 
 // ---------------------------------------------------------------------------
