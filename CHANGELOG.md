@@ -6,6 +6,17 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- **Fixed** a zombie-process leak when the daemon runs as container PID 1 (resolves issue #12).
+  `praector` now sets Dolt's `DOLT_DISABLE_EVENT_FLUSH` in its own environment at startup
+  **only when the variable is absent**, so every child it launches (daemon Dolt queries,
+  worker-launched shims, and operator one-shots) inherits the suppression of Dolt's detached
+  `send-metrics` telemetry fork that a reaperless PID 1 never reaps. The predicate is
+  presence-based to match how Dolt reads it — an operator who already set the variable, to any
+  value including the empty string, is left byte-identical and never overwritten or cleared.
+  This is config-independent insurance; the complete deployment-side remedy remains giving the
+  container a real init (e.g. Compose `init: true`), since on the bundled Dolt 2.8.x
+  `metrics.disabled` alone does not stop the fork. No new command, flag, knob, or MCP surface.
+
 ## [0.4.1] - 2026-12-20
 
 - Added a **once-per-Collection origin base refresh** so a Collection is never silently
