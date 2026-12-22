@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+## [0.4.2] - 2026-12-22
+
 - **Fixed** a zombie-process leak when the daemon runs as container PID 1 (resolves issue #12).
   `praector` now sets Dolt's `DOLT_DISABLE_EVENT_FLUSH` in its own environment at startup
   **only when the variable is absent**, so every child it launches (daemon Dolt queries,
