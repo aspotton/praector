@@ -64,6 +64,8 @@ Collection state is derived from the graph:
 | `advise` | Recommends one strategic technical direction | read-only |
 | `implement` | Makes the bounded project-file change | write |
 | `review` | Independently verifies the integrated implementation | read-only |
+| `challenge` | Proposes counterexamples and exact tests | scheduler-owned, read-only |
+| `verify` | Checks the complete candidate and required tests | scheduler-owned, read-only |
 
 Only coordinators may perform graph repair such as adding dependencies or superseding Tasks. Other workers request durable work or coordinator attention. Read-only mutation checks are deterministic; a capability violation is an execution/protocol failure, not a semantic review rejection.
 
@@ -102,7 +104,7 @@ These are separate boundaries:
 
 ```text
 Collection COMPLETE
-  |-- revise (only before acceptance) -> RUNNING -> fresh implement/review -> COMPLETE
+  |-- revise (only before acceptance) -> RUNNING -> fresh implement/review -> integrated verification -> COMPLETE
   |-- collection PR delivery -> external PR record; still COMPLETE
   `-- explicit acceptance -> target branch integration + acceptance record
 ```
@@ -130,4 +132,6 @@ Praector has two ways to observe state changes:
 - **Poll** with `praector events [TARGET] [--since CURSOR]`, which reads the durable `events` table directly from the store and needs **no daemon running**. This is the right default for a short-lived worker session, a one-off audit, or a scripted paging loop that must not hold a connection open across a process boundary.
 - **Push** by opening a scoped SSE stream against an **already-running** daemon with MCP enabled: `GET http://127.0.0.1:8765/mcp?collection=COL-...` with `Accept: text/event-stream`, `MCP-Protocol-Version: 2025-06-18`, and any of the `project`/`collection`/`type`/`level` query parameters to narrow what the connection receives. Live delivery and Last-Event-ID reconnect replay both honour those same parameters, so a stream never receives foreign rows. The stream is **observation-only**: it launches no process, enqueues nothing, and bypasses no gate.
 
-Push is available only when a daemon is running and `[mcp] enabled = true` (or `PRAECTOR_MCP=…`), and the four query parameters are delivery filters only, not authorization. `logging/setLevel` on the JSON-RPC surface is an **all-streams broadcast** (exact for one observer, last-writer-wins across many) because `mcp.LoggingProvider` carries no session identity; per-connection `setLevel` is deferred roadmap work. Default level is `info`, and any event type not explicitly listed in the mapping is `debug` and therefore muted by default — pass `level=debug` on the subscribe URL (or issue a broadcast `setLevel`) to see it. See [Operations § Server-initiated event stream](../../../docs/OPERATIONS.md#server-initiated-event-stream-sse) for the full contract.
+Push is available only when a daemon is running and `[mcp] enabled = true` (or `PRAECTOR_MCP=…`), and the four query parameters are delivery filters only, not authorization. `logging/setLevel` on the JSON-RPC surface is an **all-streams broadcast** (exact for one observer, last-writer-wins across many) because `mcp.LoggingProvider` carries no session identity; per-connection `setLevel` is deferred roadmap work. Default level is `info`, and any event type not explicitly listed in the mapping is `debug` and therefore muted by default — pass `level=debug` on the subscribe URL (or issue a broadcast `setLevel`) to see it. See [Operations § Server-initiated event stream](../../../../docs/OPERATIONS.md#server-initiated-event-stream-sse) for the full contract.
+
+New implementation Collections require the configured verification policy on the reviewed commit. Earlier Collections have no policy row. Completed gate failures are historical findings, while a failed execution needs recovery. A new review or implementation invalidates prior proof.

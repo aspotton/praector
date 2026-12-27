@@ -312,9 +312,13 @@ praector profile show explore
 praector profile show critic
 praector profile show plan_review
 praector profile show advise
+praector profile show challenge
+praector profile show verify
 ```
 
 `profile list` shows capability mode (read-only/write) and the human-facing role title. `profile show` prints the mandatory embedded prompt from `internal/assets/prompts/<profile>.md`. See [PROFILES.md](PROFILES.md).
+
+The scheduler owns `challenge` and `verify`. Inspect their prompts with the commands above. They cannot be requested manually. For new implementation Collections, `collection show COL-ID` exposes the policy and verification summary. Use `result show T-ID` for receipts and [verification troubleshooting](VERIFICATION.md#inspecting-and-recovering) for next steps.
 
 ## Task
 

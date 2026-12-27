@@ -65,3 +65,7 @@ Lead with the current durable outcome. Name IDs and status values exactly. Say w
 ## Version-specific source of truth
 
 The running surface is authoritative for the installed version: live MCP schemas and returned durable state when using the server, and `praector <command> --help` plus returned durable state when using the binary. For deeper repository-specific behavior, consult [Operations](../../../docs/OPERATIONS.md), [CLI](../../../docs/CLI.md), [Architecture](../../../docs/ARCHITECTURE.md), [Agent protocol](../../../docs/AGENT_PROTOCOL.md), [Workspaces](../../../docs/WORKSPACES.md), and [State and recovery](../../../docs/STATE_AND_RECOVERY.md) rather than relying on model memory.
+
+## Integrated verification
+
+Inspect the Collection's verification summary and the gate Task results before reporting a reviewed candidate ready for delivery. Check the commit and receipts. A basic pass means no extra tests ran. Challenge and verify are scheduler-owned. Never create them manually, supply receipts, or bypass a failed check. See [the verification guide](../../../docs/VERIFICATION.md).

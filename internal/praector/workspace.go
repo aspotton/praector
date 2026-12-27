@@ -1379,6 +1379,17 @@ func (w *GitWorkspace) AcceptCollection(project, collection Row, targetBranch st
 		return nil, err
 	}
 	sc, before := strings.TrimSpace(sp.Stdout), strings.TrimSpace(tp.Stdout)
+	// The CLI can spend time between planning and executing acceptance.
+	// Validate again here and merge the resolved object, never a moving ref.
+	if S(collection, "verification_level") != "" {
+		tasks, e := w.Store.ListTasks(S(collection, "id"))
+		if e != nil {
+			return nil, e
+		}
+		if e = requireVerifiedHead(collection, tasks, sc); e != nil {
+			return nil, e
+		}
+	}
 	if ip := S(collection, "integration_worktree"); ip != "" && exists(ip) {
 		dirty, err := w.IsDirty(ip)
 		if err != nil {
@@ -1440,13 +1451,13 @@ func (w *GitWorkspace) AcceptCollection(project, collection Row, targetBranch st
 	}
 	mode := "ff-only"
 	if noFF {
-		p, mergeErr := w.git(targetWT, false, "merge", "--no-ff", source, "-m", fmt.Sprintf("Accept %s: %s", S(collection, "id"), S(collection, "title")))
+		p, mergeErr := w.git(targetWT, false, "merge", "--no-ff", sc, "-m", fmt.Sprintf("Accept %s: %s", S(collection, "id"), S(collection, "title")))
 		if mergeErr != nil || p.Code != 0 {
 			_, _ = w.git(targetWT, false, "merge", "--abort")
 			return nil, fmt.Errorf("Acceptance merge conflict for %s into %s: %s", S(collection, "id"), target, strings.TrimSpace(firstNonEmpty(p.Stderr, p.Stdout)))
 		}
 		mode = "no-ff"
-	} else if _, err = w.git(targetWT, true, "merge", "--ff-only", source); err != nil {
+	} else if _, err = w.git(targetWT, true, "merge", "--ff-only", sc); err != nil {
 		return nil, err
 	}
 	ap, err := w.git(targetWT, true, "rev-parse", "HEAD")

@@ -511,6 +511,16 @@ Examples:
 - If changing recovery, simulate stale Session/Attempt state and prove a fresh Attempt can resume from durable Git state.
 - If changing read-only enforcement, prove unauthorized mutation cannot become integrated state.
 
+## Integrated verification tests
+
+Keep the classifier and generation digest in `verification.go`, the shared terminal decision and staging in `verification_gate.go`, and fixed runner protocols in `probes.go`. Update the [verification matrix](VERIFICATION.md) whenever check IDs or interpretation change. Keep the snapshot query count constant and treat model-supplied outcomes as untrusted.
+
+```bash
+go test ./internal/praector -run 'Test(Verification|IntegratedVerification|BasicVerification|ManagedProbe|ProbeSelector)'
+```
+
+The regression contract uses mismatched public and backend limits and independent comparison controls. Run with Git, Go and Python with pytest on PATH to exercise positive, missing, skipped and failing selections. The project runner fixture uses a temporary repository and an operator adapter. PR delivery uses a local provider double.
+
 ## Manual smoke test
 
 A useful end-to-end smoke objective is:
@@ -525,6 +535,8 @@ Expected lifecycle:
 coordinator COMPLETE
 implement   COMPLETE
 review      COMPLETE (verdict=pass)
+challenge   COMPLETE (strict endpoint check)
+verify      COMPLETE (test receipts for the integrated commit)
 Collection  COMPLETE
 ```
 

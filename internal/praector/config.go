@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-var ProfileNames = []string{"coordinator", "explore", "critic", "plan_review", "research", "implement", "review", "advise"}
-var ReadOnlyProfiles = map[string]bool{"coordinator": true, "explore": true, "critic": true, "plan_review": true, "research": true, "review": true, "advise": true}
+var ProfileNames = []string{"coordinator", "explore", "critic", "plan_review", "research", "implement", "review", "advise", "challenge", "verify"}
+var ReadOnlyProfiles = map[string]bool{"coordinator": true, "explore": true, "critic": true, "plan_review": true, "research": true, "review": true, "advise": true, "challenge": true, "verify": true}
 var WriteProfiles = map[string]bool{"implement": true}
 
 // BrowserProfiles is the single named set of profiles that may receive real-browser
@@ -37,6 +37,8 @@ var ProfileTitles = map[string]string{
 	"implement":   "Implementation Worker",
 	"review":      "Implementation Reviewer",
 	"advise":      "Strategic Advisor",
+	"challenge":   "Independent Challenger",
+	"verify":      "Collection Verifier",
 }
 
 type Limits struct {
@@ -67,16 +69,17 @@ func DefaultProjectCapabilities() ProjectCapabilities {
 }
 
 type ProjectConfig struct {
-	ProjectID       string
-	Name            string
-	Root            string
-	BaseBranch      string
-	Harness         string
-	OpenCodeCommand string
-	Models          map[string]string
-	Limits          Limits
-	Capabilities    ProjectCapabilities
-	CDPURL          string
+	VerificationLevel string
+	ProjectID         string
+	Name              string
+	Root              string
+	BaseBranch        string
+	Harness           string
+	OpenCodeCommand   string
+	Models            map[string]string
+	Limits            Limits
+	Capabilities      ProjectCapabilities
+	CDPURL            string
 }
 
 func (p ProjectConfig) ModelFor(profile string) string    { return strings.TrimSpace(p.Models[profile]) }
@@ -421,7 +424,11 @@ func ReadProjectMarker(path string) (ProjectConfig, error) {
 	if base == "" {
 		base = "main"
 	}
-	return ProjectConfig{ProjectID: pr["id"], Name: pr["name"], Root: filepath.Clean(root), BaseBranch: base, Harness: harness, OpenCodeCommand: cmd, Models: models, Limits: lim, Capabilities: caps, CDPURL: cdpURL}, nil
+	level, err := verificationLevel(d["verification"]["level"])
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	return ProjectConfig{VerificationLevel: level, ProjectID: pr["id"], Name: pr["name"], Root: filepath.Clean(root), BaseBranch: base, Harness: harness, OpenCodeCommand: cmd, Models: models, Limits: lim, Capabilities: caps, CDPURL: cdpURL}, nil
 }
 
 func tomlString(v string) string { return strconv.Quote(v) }
@@ -449,6 +456,11 @@ func WriteProjectMarker(c ProjectConfig) (string, error) {
 	}
 	fmt.Fprintf(&b, "\n[capabilities]\ncurrent_external_research = %t\nbrowser = %t\nbase_fetch = %t\n", caps.CurrentExternalResearch, caps.Browser, caps.BaseFetch)
 	fmt.Fprintf(&b, "\n[browser]\ncdp_url = %s\n", tomlString(c.BrowserCDPURL()))
+	level, err := verificationLevel(c.VerificationLevel)
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprintf(&b, "\n[verification]\nlevel = %s\n", tomlString(level))
 	l := c.Limits
 	fmt.Fprintf(&b, "\n[limits]\nmax_task_depth = %d\nmax_tasks_per_collection = %d\nmax_children_per_task = %d\nmax_parallel_tasks = %d\nmax_attempts_per_task = %d\ntask_timeout_seconds = %d\n", l.MaxTaskDepth, l.MaxTasksPerCollection, l.MaxChildrenPerTask, l.MaxParallelTasks, l.MaxAttemptsPerTask, l.TaskTimeoutSeconds)
 	return p, os.WriteFile(p, []byte(b.String()), 0644)
@@ -459,7 +471,7 @@ func ProjectConfigJSON(c ProjectConfig) Row {
 	if !caps.explicit {
 		caps = DefaultProjectCapabilities()
 	}
-	return Row{"harness": c.Harness, "opencode_command": c.OpenCodeCommand, "models": c.Models, "capabilities": Row{"current_external_research": caps.CurrentExternalResearch, "browser": caps.Browser, "base_fetch": caps.BaseFetch}, "browser": Row{"cdp_url": c.BrowserCDPURL()}, "limits": Row{"max_task_depth": c.Limits.MaxTaskDepth, "max_tasks_per_collection": c.Limits.MaxTasksPerCollection, "max_children_per_task": c.Limits.MaxChildrenPerTask, "max_parallel_tasks": c.Limits.MaxParallelTasks, "max_attempts_per_task": c.Limits.MaxAttemptsPerTask, "task_timeout_seconds": c.Limits.TaskTimeoutSeconds}}
+	return Row{"verification_level": c.VerificationLevel, "harness": c.Harness, "opencode_command": c.OpenCodeCommand, "models": c.Models, "capabilities": Row{"current_external_research": caps.CurrentExternalResearch, "browser": caps.Browser, "base_fetch": caps.BaseFetch}, "browser": Row{"cdp_url": c.BrowserCDPURL()}, "limits": Row{"max_task_depth": c.Limits.MaxTaskDepth, "max_tasks_per_collection": c.Limits.MaxTasksPerCollection, "max_children_per_task": c.Limits.MaxChildrenPerTask, "max_parallel_tasks": c.Limits.MaxParallelTasks, "max_attempts_per_task": c.Limits.MaxAttemptsPerTask, "task_timeout_seconds": c.Limits.TaskTimeoutSeconds}}
 }
 
 func ProjectConfigFromRow(r Row) ProjectConfig {
@@ -525,7 +537,7 @@ func ProjectConfigFromRow(r Row) ProjectConfig {
 		}
 	}
 	root, _ := filepath.Abs(S(r, "root_path"))
-	return ProjectConfig{ProjectID: S(r, "id"), Name: S(r, "name"), Root: root, BaseBranch: S(r, "base_branch"), Harness: h, OpenCodeCommand: cmd, Models: models, Limits: lim, Capabilities: caps, CDPURL: cdpURL}
+	return ProjectConfig{VerificationLevel: S(raw, "verification_level"), ProjectID: S(r, "id"), Name: S(r, "name"), Root: root, BaseBranch: S(r, "base_branch"), Harness: h, OpenCodeCommand: cmd, Models: models, Limits: lim, Capabilities: caps, CDPURL: cdpURL}
 }
 
 func MarshalPretty(v any) string { b, _ := json.MarshalIndent(v, "", "  "); return string(b) }

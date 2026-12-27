@@ -142,3 +142,7 @@ praector collection show COL-xxxxxxxxxx   # JSON: policy, revisions, acceptance,
 ```
 
 `collection show`, `task show`, and `project show` print JSON suitable for parsing; other commands print human text. A successful `run`/`retry`/`revise` return value means durable work exists, not that it completed.
+
+## Integrated verification
+
+Inspect `praector collection show COL-ID` and `praector result show T-ID`. The scheduler creates the read-only roles shown by `praector profile show challenge` and `praector profile show verify`. Configure the level in the project marker. No additional command or flag is needed.

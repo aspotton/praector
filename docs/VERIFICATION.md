@@ -1,0 +1,107 @@
+# Integrated verification
+
+[Operations](OPERATIONS.md) · [Worker protocol](AGENT_PROTOCOL.md) · [Recovery](STATE_AND_RECOVERY.md)
+
+New CLI and MCP submissions pin the project's verification setting when the Collection is created. Earlier Collections have no policy row and keep their original completion rules. Research and advice without a completed implementation do not need a verification Task.
+
+## What runs
+
+Set the level in the project's `.praector/project.toml`. Missing settings default to `auto`.
+
+```toml
+[verification]
+level = "auto"
+```
+
+| Setting | Additional work after every implementation has independent passing review |
+| --- | --- |
+| `auto` | Basic for documentation-only changes without mandatory QA. Otherwise start at standard and raise the level for detected risks. |
+| `basic` | Explicit override for any change. The scheduler records the reviewed commit in a verify Task without invoking a model or extra tests. |
+| `standard` | At least one read-only verify Task proposing an executable behavior test and any required QA checks. Risk cues can raise the level. |
+| `strict` | At least one independent challenge followed by verify. Both must cover every required check. |
+| `critical` | Strict plus a test of a protected invariant, such as denial, recovery after interruption, or unchanged protected state. |
+
+The two model settings `challenge` and `verify` are optional entries under `[models]`. A different model can provide another perspective. Both profiles are scheduler-owned, read-only and have no browser grant. The challenger receives the original objective and checks without completed dependency summaries. The verifier receives the earlier results as well.
+
+```mermaid
+flowchart TD
+    A["Reviewed implementations and settled graph"] --> B["Pin integration commit and derive checks"]
+    B --> C{"Effective level"}
+    C -->|Basic| D["Record review-only decision"]
+    C -->|Standard| E["Verify integrated behavior"]
+    C -->|Strict or critical| F["Challenge assumptions and run probes"]
+    F -->|Pass| E
+    F -->|Fail| G{"Repair budget left?"}
+    E -->|Fail| G
+    G -->|Yes| H["Repair and independently review"]
+    H --> A
+    G -->|No| I["Blocked"]
+    E -->|Pass| J["Collection complete"]
+    D --> J
+    J --> K["Recheck commit at delivery or acceptance"]
+```
+
+## Deriving useful checks
+
+Praector examines the objective, changed paths and added production lines. This is a heuristic. For numeric cues, the objective can use prose such as "limit of 50000". Code additions must assign a named bound. An incidental SQL `LIMIT 1` or connection timeout does not establish a row capacity. The critic and plan reviewer must still trace material assumptions through callers, dependencies and fallback paths. Put a concrete acceptance requirement in a QA directive with a leading `MUST:` or `MUST NOT:` to require its own selector outside basic mode. Each check key appears in `verification_plan.checks`. A single parameterized test can cover several inputs. The required test must already be committed to the candidate.
+
+| Cue | Required check or change in level |
+| --- | --- |
+| Non-basic candidate | `behavior` exercises a real caller. Each mandatory QA directive adds its own ID. |
+| Database, storage, concurrency, API, cache or recovery | At least strict. |
+| Recognized positive numeric limit, cap or batch size | `boundary:N` covers N−1, N and N+1. Use bounded simulations for impractical sizes. |
+| Database plus numeric limit | `downstream_budget` accounts for fixed arguments, optional context and per-item cost. Force the large-input path. |
+| Comparison, parity, fingerprint or validation | Distinct `reject_change` and `preserve_equivalence` selectors exercise both sides of the checker. |
+| Sensitive operations such as authorization, destructive writes or payments | Critical, including `invariant`. |
+
+For example, a public limit of 50,000 rows does not imply that the database accepts that many parameters in a statement. With a fixture limit of 32,766, two fixed parameters and one per row, the effective batch holds 32,764 rows. Add a third fixed parameter and the capacity drops to 32,763. Test both sides of each effective boundary with consistent ordering, full results and forced fallback. Also exercise 49,999, 50,000 and 50,001 at the public interface.
+
+For a database comparison tool, corrupt a stored fingerprint while keeping source fields identical. Assert the exact discrepancy before recomputing anything. Separately change compression or consistently remap IDs without changing relationships and require an equivalent result. A broken link must still fail. These examples illustrate test design. The scheduler checks execution and coverage keys. People and reviewers judge whether the assertions really prove the behavior.
+
+## Worker result and runners
+
+A minimal standard verification proposal follows. Add one entry per additional required key. Challenge passes also require a nonempty `hypotheses` array of nonblank strings. Each scenario and expected value is limited to 4,096 bytes.
+
+```json
+{
+  "status": "complete",
+  "verdict": "pass",
+  "summary": "The public lookup returns every matching record in order.",
+  "probes": [
+    {
+      "check": "behavior",
+      "runner": "go",
+      "target": "./internal/search::TestLookupOrder",
+      "scenario": "Look up three records with optional context",
+      "expected": "All three IDs return in reference order"
+    }
+  ]
+}
+```
+
+| Runner | Target example | Positive signal required in addition to exit zero |
+| --- | --- | --- |
+| `go` | `.::TestLookup` or `./internal/search::TestLookupOrder` | An exact passing test event from uncached `go test -json`. |
+| `pytest` | `tests/test_search.py::test_order` or `tests/test_search.py::TestLookup::test_order` | A passing pytest summary for the selected node or its parameterizations. |
+| `project` | `lookup-order` | The operator's executable returns exactly `PASS lookup-order` on stdout, ignoring surrounding whitespace. |
+
+For another language or special setup, install an executable at `$PRAECTOR_HOME/verification/<project-id>/run` (`run.exe` on Windows). It receives one identifier as its sole argument and runs in the disposable checkout. Map known identifiers to fixed tests, fail unknown identifiers, check actual selection and results, then print the positive signal only on success. Do not evaluate the identifier as shell input. Project identifiers for tests start with an ASCII letter or digit and allow letters, digits, dots, colons, underscores and hyphens up to 128 characters. A worker cannot submit a script or a receipt.
+
+The scheduler runs tests in a temporary local clone detached at the pinned commit. It resets and cleans the checkout between selectors. Untracked test files, a checkout-local virtual environment and generated artifacts do not follow the candidate. Put Go and/or Python with pytest on the daemon's PATH as needed. The subprocess environment uses an allowlist and sets `PYTHONPATH=src`. All tests for one proposal share a fresh `task_timeout_seconds` budget. Each output stream is capped at 2 MiB per selector. Missing selection, skips, failures, timeouts and excess output cannot pass.
+
+**Run only trusted repository code.** Tests execute as the daemon user and can access host files and the network. A disposable clone protects the candidate from incidental edits. It provides no OS sandbox. Keep credentials out of test fixtures and output. Use an isolated runner account or container for untrusted work.
+
+## Inspecting and recovering
+
+```bash
+praector collection show COL-ID
+praector task show T-ID
+praector result show T-ID
+```
+
+Look for `verification_level` and the derived `verification` summary on the Collection. The Task's result includes the attempt, commit, test selector, exit code, outcome, artifact filename and SHA-256 digest. JSON logs under `$PRAECTOR_HOME/artifacts/<task-id>/attempt-<number>/` contain the command and captured output. PR bodies summarize successful selections. The receipt records the execution at that time. Delivery rechecks durable receipts and Git identity without rerunning tests or reading local logs.
+
+- A reproducible defect or missing regression gets a completed negative verdict. Supply `"verdict":"fail"` and `findings` as a nonempty array of strings describing input, expected output and observed failure. The scheduler starts up to two automatic implementation repairs per Collection, subject to normal request limits. Each needs independent review and new integrated verification. A third failed verdict holds the Collection at `VERIFICATION_FAILED`.
+- A runner that cannot start, an expired budget, or an infrastructure error fails the Task. Restore the runner or environment and use the normal failed-task retry path. The original verification plan remains pinned.
+- New completed implementation or review work and changes to mandatory QA invalidate past evidence. If the integration ref moves outside Praector, delivery refuses the stale SHA. Reconcile the change through reviewed work. Use a revision for a completed, unaccepted Collection.
+- Failed gates and relevant operator revisions can write a deduplicated project memory of kind `verification_pattern`. Only fixed guidance is promoted. Detailed findings remain with the originating Task. Future critics receive accepted project memories.

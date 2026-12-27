@@ -2759,6 +2759,22 @@ func (s *Scheduler) ExecuteTask(taskID string) {
 		handleErr(err)
 		return
 	}
+	if verificationRole(S(task, "profile")) {
+		p, e := taskVerificationPlan(task)
+		if e != nil {
+			handleErr(e)
+			return
+		}
+		if p.Level == "basic" {
+			if e = s.finishVerification(project, task, attempt, true); e != nil {
+				handleErr(e)
+				return
+			}
+			finished, _ := s.Store.GetTask(taskID)
+			_ = s.Store.FinishAttempt(S(attempt, "id"), AttemptSucceeded, nil, M(finished, "result"), "", logPath)
+			return
+		}
+	}
 	if ReadOnlyProfiles[S(task, "profile")] {
 		readOnlyBaseline, err = s.Workspace.WorkspaceSnapshot(workdir)
 		if err != nil {
@@ -2823,7 +2839,14 @@ func (s *Scheduler) ExecuteTask(taskID string) {
 	} else if harnessResult.ExitCode == 0 {
 		sessionStatus = "COMPLETE"
 	}
-	_ = s.Store.FinishSession(S(session, "id"), harnessResult.ExternalSessionID, sessionStatus)
+	if verificationRole(S(task, "profile")) {
+		// Keep the session recoverable through scheduler-owned test execution.
+		// The harness PID has already exited and must not be signalled on recovery.
+		_ = s.Store.SetSessionPID(S(session, "id"), 0)
+		defer func() { _ = s.Store.FinishSession(S(session, "id"), harnessResult.ExternalSessionID, sessionStatus) }()
+	} else {
+		_ = s.Store.FinishSession(S(session, "id"), harnessResult.ExternalSessionID, sessionStatus)
+	}
 	current, err := s.Store.GetTask(taskID)
 	if err != nil {
 		handleErr(err)
@@ -2841,7 +2864,7 @@ func (s *Scheduler) ExecuteTask(taskID string) {
 	}
 	if S(current, "status") == TaskRunning {
 		if harnessResult.ExitCode == 0 {
-			if S(task, "profile") == "review" || S(task, "profile") == "plan_review" {
+			if S(task, "profile") == "review" || S(task, "profile") == "plan_review" || verificationRole(S(task, "profile")) {
 				protocolFailure = s.handleMissingReviewVerdict(projectCfg, task, attempt)
 			} else {
 				// Phantom-write floor. This branch only runs while the task is still
@@ -2920,6 +2943,10 @@ func (s *Scheduler) ExecuteTask(taskID string) {
 					s.raiseTaskFailureAttention(&attentionRaised, project, taskID, "Integration failed for "+taskID+": "+e.Error())
 				}
 			}
+		}
+	} else if verificationRole(profile) && S(current, "status") == TaskVerifying {
+		if e := s.finishVerification(project, current, attempt, harnessResult.ExitCode == 0 && !harnessResult.TimedOut && protocolFailure == ""); e != nil {
+			protocolFailure = e.Error()
 		}
 	} else if profile == "review" {
 		_ = s.handleFailedReview(project, current)
@@ -3445,7 +3472,7 @@ func (s *Scheduler) reconcileCollection(collectionID string) (string, error) {
 	// preserves the heal-to-COMPLETE-in-the-same-tick contract the carry sweeps rely on.
 	// Only a commit racing this single batched read changes direction: it is observed on
 	// the NEXT tick instead of partway through the pass (docs/PERFORMANCE.md Phase 3.6).
-	return s.Store.reconcileCollectionBatched(collectionID)
+	return s.Store.reconcileCollectionBatched(collectionID, s.stageVerification)
 }
 
 func (s *Scheduler) reconcileCollectionSafely(collectionID string) string {

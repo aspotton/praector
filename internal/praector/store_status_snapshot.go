@@ -530,7 +530,12 @@ func terminalStateForCollection(collection Row, tasks, edges Rows, openRevisions
 		pp := effectivePlanningPolicy(collection)
 		stale := pp.CriticRequired && B(criticRow, "stale")
 		if !missingDelivery && len(mr) == 0 && !stale {
-			desired = "COMPLETE"
+			d := decideVerification(collection, tasks)
+			if d.pending() {
+				desired = "RUNNING"
+			} else if d.blocked == "" {
+				desired = "COMPLETE"
+			}
 		}
 	} else if hasExec || runnable {
 		desired = "RUNNING"
@@ -597,6 +602,9 @@ func collectionBlockedReason(collection Row, tasks, edges Rows, openRevisions Ro
 		}
 		if stale {
 			return blockedReasonCriticStale, ""
+		}
+		if d := decideVerification(collection, tasks); d.blocked != "" {
+			return "VERIFICATION_FAILED", d.blocked
 		}
 	}
 	return "", ""
@@ -810,7 +818,7 @@ func collectionSnapshotStatements(ids []string) []string {
 	in := sqlIDList(ids)
 	runningWhere := "s.status='RUNNING'"
 	return []string{
-		"SELECT * FROM collections WHERE id IN " + in,
+		collectionSelect + "IN " + in,
 		"SELECT * FROM tasks WHERE collection_id IN " + in + " ORDER BY collection_id,created_at",
 		"SELECT * FROM task_edges WHERE collection_id IN " + in + " ORDER BY collection_id,created_at",
 		"SELECT * FROM collection_revisions WHERE collection_id IN " + in + " ORDER BY collection_id,created_at",
@@ -982,7 +990,7 @@ func (s *Store) reconcileCollectionSnapshot(sn *collectionSnapshot) error {
 // no staler toward same-tick writes than the per-query reads it replaces. What changes is
 // only the direction the docs sanction: a commit racing the single batched read is
 // observed on the NEXT tick instead of partway through the pass.
-func (s *Store) reconcileCollectionBatched(cid string) (string, error) {
+func (s *Store) reconcileCollectionBatched(cid string, stage ...func(*collectionSnapshot) error) (string, error) {
 	snaps, err := s.loadCollectionRows([]string{cid})
 	if err != nil {
 		return "", err
@@ -996,6 +1004,13 @@ func (s *Store) reconcileCollectionBatched(cid string) (string, error) {
 	}
 	if err = s.reconcileCollectionSnapshot(sn); err != nil {
 		return "", err
+	}
+	if len(stage) > 0 && S(sn.collection, "status") == "RUNNING" && S(sn.collection, "verification_level") != "" && len(sn.openRevisions) == 0 {
+		if settled, _, _ := collectionTerminalFlags(sn.tasks); settled {
+			if err = stage[0](sn); err != nil {
+				return "", err
+			}
+		}
 	}
 	return S(sn.collection, "status"), nil
 }

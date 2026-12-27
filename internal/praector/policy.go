@@ -755,6 +755,9 @@ func ValidateResearchConsumerResult(result Row, researchTasks Rows, requirePass 
 }
 
 func ValidateExternalConformanceReviewResult(result Row) error {
+	return validateExternalReview(result, false)
+}
+func validateExternalReview(result Row, explicit bool) error {
 	if strings.ToLower(strings.TrimSpace(S(result, "verdict"))) != "pass" {
 		return nil
 	}
@@ -769,9 +772,12 @@ func ValidateExternalConformanceReviewResult(result Row) error {
 			continue
 		}
 		kind := strings.ToLower(strings.TrimSpace(S(oracle, "kind")))
-		used := true
+		used := !explicit
 		if oracle["used"] != nil {
 			used = B(oracle, "used")
+		}
+		if explicit && (strings.TrimSpace(S(oracle, "name")) == "" || oracle["used"] != true) {
+			continue
 		}
 		if used && (kind == "independent_implementation" || kind == "official_reference_oracle" || kind == "live_provider_oracle") {
 			return nil

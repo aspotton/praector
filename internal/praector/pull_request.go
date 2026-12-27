@@ -422,6 +422,21 @@ func BuildPullRequestBody(collection Row, tasks Rows, sourceCommit string, extra
 		lines = append(lines, "- No completed implementation task recorded.")
 	}
 	lines = append(lines, "", "## Verification", "")
+	if d := decideVerification(collection, tasks); d.verified != nil && requireVerifiedHead(collection, tasks, sourceCommit) == nil {
+		plan, _ := taskVerificationPlan(d.verified)
+		if plan.Level == "basic" {
+			lines = append(lines, "- Basic policy retained independent review without extra test execution.")
+		} else {
+			lines = append(lines, fmt.Sprintf("- Integrated verification passed (%s) on %s.", plan.Level, sourceCommit))
+			for _, gate := range []Row{d.challenge, d.verified} {
+				var receipts []Receipt
+				_ = json.Unmarshal([]byte(JSONDumps(M(gate, "result")["receipts"])), &receipts)
+				for _, r := range receipts {
+					lines = append(lines, fmt.Sprintf("- %s passed %s via %s %s", S(gate, "profile"), r.Check, r.Runner, r.Target))
+				}
+			}
+		}
+	}
 	if len(reviews) > 0 {
 		lines = append(lines, "- Independent Praector review: **PASS**")
 		seen := map[string]bool{}

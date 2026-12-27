@@ -11,6 +11,8 @@ import (
 type profileGuide struct{ Purpose, Own, Delegate string }
 
 var profileGuidance = map[string]profileGuide{
+	"challenge":   {"Challenge the integrated candidate independently.", "Develop counterexamples and select exact regression probes.", "Do not delegate. Report failures to the scheduler."},
+	"verify":      {"Decide whether the entire collection meets the original objective.", "Reconcile task interactions, findings and exact test selectors.", "Do not delegate. Report failures to the scheduler."},
 	"coordinator": {"Produce/refine a decision-complete durable work graph and own graph-level reasoning.", "Consume exploration/critic evidence, resolve planning assumptions, decompose work, and define dependencies/verification.", "Repository exploration, substantive research, implementation, independent plan review, implementation review, or specialist consultation."},
 	"explore":     {"Map the existing repository/system surface relevant to the Collection objective before planning.", "Inspect relevant files, modules, tests, configuration, runtime boundaries, callers/dependencies, existing patterns, and documentation; return evidence-grounded current-state context.", "Solution design, architecture preference, implementation, graph mutation, or independent review."},
 	"critic":      {"Challenge the request before planning by surfacing hidden intent, ambiguity, scope hazards, and verification gaps.", "Intent classification, evidence-grounded gap analysis, planner directives, risk/assumption analysis, and QA directives.", "Implementation or graph mutation. Request bounded research only when decisive evidence is genuinely missing."},
@@ -31,7 +33,7 @@ var availableProfiles = map[string]string{
 	"advise":      "Use for difficult conceptual/architectural judgment and a concrete recommendation.",
 }
 
-var resultKeys = []string{"verdict", "recommendation", "confidence", "intent_classification", "planner_directives", "qa_directives", "assumptions", "findings", "evidence", "artifacts", "risks", "unresolved", "as_of", "sources", "claims", "verification_oracles", "research_consistency", "authoritative_oracle_unavailable_reason", "oracle_exception_decision_id", "research_required", "explore_required", "directive_dispositions", "additions", "impact_enumeration", "probes"}
+var resultKeys = []string{"receipts", "hypotheses", "verdict", "recommendation", "confidence", "intent_classification", "planner_directives", "qa_directives", "assumptions", "findings", "evidence", "artifacts", "risks", "unresolved", "as_of", "sources", "claims", "verification_oracles", "research_consistency", "authoritative_oracle_unavailable_reason", "oracle_exception_decision_id", "research_required", "explore_required", "directive_dispositions", "additions", "impact_enumeration", "probes"}
 
 const readOnlyCapabilityPrompt = "This task is read-only. Editor permissions are denied, but shell commands, tests, imports, build tools, and smoke checks can still create or modify repository files. Treat **no net workspace mutation** as part of the task's completion contract.\n\n" +
 	"- At the start of the attempt, capture the worktree state (normally `git status --porcelain=v1 --untracked-files=all`) so you know the baseline.\n" +
@@ -221,6 +223,19 @@ func BuildTaskEnvelope(store *Store, project, collection, task, attempt Row) (st
 	if inheritedDirectives := inheritedDirectiveProjection(directiveAncestors); len(inheritedDirectives) > 0 {
 		ctx["inherited_directives"] = inheritedDirectives
 	}
+	if verificationRole(S(task, "profile")) {
+		plan, e := taskVerificationPlan(task)
+		if e != nil {
+			return "", e
+		}
+		ctx["verification_plan"] = plan
+		if S(task, "profile") == "challenge" {
+			ctx["completed_dependencies"] = []any{}
+		}
+	}
+	if level := S(collection, "verification_level"); level != "" {
+		ctx["verification_level"] = level
+	}
 	if parent != nil {
 		ctx["parent"] = resultSummary(parent)
 	} else {
@@ -235,7 +250,9 @@ func BuildTaskEnvelope(store *Store, project, collection, task, attempt Row) (st
 	}
 	avail := map[string]string{}
 	for k, v := range availableProfiles {
-		avail[k] = v
+		if !verificationRole(S(task, "profile")) {
+			avail[k] = v
+		}
 	}
 	if S(task, "profile") == "coordinator" {
 		avail["coordinator"] = "Do not create another coordinator merely to delegate reasoning; you already own graph-level authority."

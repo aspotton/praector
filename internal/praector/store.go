@@ -1024,6 +1024,9 @@ func (s *Store) CreateCollection(projectID, title, obj string) (Row, error) {
 	return s.GetCollection(id)
 }
 func (s *Store) CreateCollectionWithCoordinator(projectID, title, obj, coordObj string) (Row, Row, error) {
+	return s.createWithVerification(projectID, title, obj, coordObj, "")
+}
+func (s *Store) createWithVerification(projectID, title, obj, coordObj, level string) (Row, Row, error) {
 	cid := MakeID("COL")
 	tid := MakeID("T")
 	branch := "praector/collections/" + strings.ToLower(cid)
@@ -1035,6 +1038,12 @@ func (s *Store) CreateCollectionWithCoordinator(projectID, title, obj, coordObj 
 	tevt := MakeID("EVT")
 	err := s.withLock(func() error {
 		q := fmt.Sprintf("INSERT INTO collections (id,project_id,title,objective,status,integration_branch,created_at,updated_at) VALUES (%s,%s,%s,%s,'RUNNING',%s,%s,%s);INSERT INTO tasks (id,project_id,collection_id,parent_task_id,requested_by_task_id,profile,title,objective,reason,status,priority,depth,workspace_mode,base_commit,dedupe_key,created_at,updated_at) VALUES (%s,%s,%s,NULL,NULL,'coordinator','Initial coordination',%s,'Collection entry point','READY',50,0,'collection',NULL,%s,%s,%s);INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,NULL,NULL,'COLLECTION_CREATED',%s,%s);INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,%s,NULL,'TASK_CREATED',%s,%s)", SQLLiteral(cid), SQLLiteral(projectID), SQLLiteral(title), SQLLiteral(obj), SQLLiteral(branch), SQLLiteral(now), SQLLiteral(now), SQLLiteral(tid), SQLLiteral(projectID), SQLLiteral(cid), SQLLiteral(coordObj), SQLLiteral(key), SQLLiteral(now), SQLLiteral(now), SQLLiteral(cevt), SQLLiteral(projectID), SQLLiteral(cid), SQLLiteral(cp), SQLLiteral(now), SQLLiteral(tevt), SQLLiteral(projectID), SQLLiteral(cid), SQLLiteral(tid), SQLLiteral(tp), SQLLiteral(now))
+		if level != "" {
+			if _, e := verificationLevel(level); e != nil {
+				return e
+			}
+			q += ";INSERT INTO verification_policies (collection_id,verification_level) VALUES (" + SQLLiteral(cid) + "," + SQLLiteral(level) + ")"
+		}
 		if e := s.mutateLocked(q); e != nil {
 			return e
 		}
@@ -1055,8 +1064,11 @@ func (s *Store) CreateCollectionWithCoordinator(projectID, title, obj, coordObj 
 	t, err := s.GetTask(tid)
 	return c, t, err
 }
+
+const collectionSelect = "SELECT c.*,v.verification_level FROM collections c LEFT JOIN verification_policies v ON v.collection_id=c.id WHERE c.id "
+
 func (s *Store) GetCollection(id string) (Row, error) {
-	rows, err := s.Query("SELECT * FROM collections WHERE id=" + SQLLiteral(id) + " LIMIT 1")
+	rows, err := s.Query(collectionSelect + "=" + SQLLiteral(id) + " LIMIT 1")
 	if err != nil {
 		return nil, err
 	}
@@ -1508,6 +1520,12 @@ func (s *Store) RequestCollectionRevision(cid, reason string) (Row, Row, error) 
 	t, err := s.GetTask(tid)
 	if err != nil {
 		return nil, nil, err
+	}
+	if S(c, "verification_level") != "" {
+		plan := verificationPlan(reason, "auto", nil, "", nil)
+		if len(plan.Checks) > 1 {
+			s.recordVerificationLesson(S(c, "project_id"), cid, tid, plan)
+		}
 	}
 	return rr[0], t, nil
 }
@@ -2118,7 +2136,12 @@ func (s *Store) RetryFailedTask(tid, reason string) (Row, error) {
 	if base == "" {
 		base = S(old, "base_commit")
 	}
-	rep, _, err := s.CreateTask(CreateTaskOptions{ProjectID: S(old, "project_id"), CollectionID: S(old, "collection_id"), Profile: S(old, "profile"), Title: S(old, "title"), Objective: S(old, "objective"), Reason: "Manual retry of " + tid + ": " + reason, ParentTaskID: S(old, "parent_task_id"), RequestedByTaskID: S(old, "requested_by_task_id"), DependsOn: deps, WorkspaceMode: S(old, "workspace_mode"), BaseCommit: base, Priority: I(old, "priority"), Depth: I(old, "depth"), AllowDedupe: false})
+	retryReason := "Manual retry of " + tid + ": " + reason
+	if verificationRole(S(old, "profile")) {
+		retryReason = S(old, "reason")
+		base = S(old, "base_commit")
+	}
+	rep, _, err := s.CreateTask(CreateTaskOptions{ProjectID: S(old, "project_id"), CollectionID: S(old, "collection_id"), Profile: S(old, "profile"), Title: S(old, "title"), Objective: S(old, "objective"), Reason: retryReason, ParentTaskID: S(old, "parent_task_id"), RequestedByTaskID: S(old, "requested_by_task_id"), DependsOn: deps, WorkspaceMode: S(old, "workspace_mode"), BaseCommit: base, Priority: I(old, "priority"), Depth: I(old, "depth"), AllowDedupe: false})
 	if err != nil {
 		return nil, err
 	}
@@ -2205,6 +2228,19 @@ func (s *Store) SubmitResult(tid string, result Row, derivedConfigCandidates ...
 	to, ok := mapping[st]
 	if !ok {
 		return nil, errors.New("result status must be one of: complete, waiting, failed")
+	}
+	if verificationRole(S(before, "profile")) {
+		if S(before, "status") != TaskRunning && !(to == TaskFailed && S(before, "status") == TaskVerifying) {
+			return nil, errors.New("verification accepts results only during an active attempt")
+		}
+		if to == TaskWaiting {
+			return nil, errors.New("verification cannot delegate")
+		}
+		if to == TaskVerifying {
+			if _, e := proposedChecks(before, result); e != nil {
+				return nil, e
+			}
+		}
 	}
 	if S(before, "profile") == "research" && (st == "complete" || st == "completed") {
 		strict := strings.Contains(strings.ToLower(S(before, "title")), "fresh external research") || strings.Contains(strings.ToLower(S(before, "reason")), "fresh external evidence") || strings.HasPrefix(strings.ToLower(S(before, "title")), "research requested by")
@@ -2330,7 +2366,7 @@ func (s *Store) SubmitResult(tid string, result Row, derivedConfigCandidates ...
 			}
 		}
 		if profile == "review" && policy.ExternalConformanceRequired {
-			if e := ValidateExternalConformanceReviewResult(result); e != nil {
+			if e := validateExternalReview(result, S(collection, "verification_level") != ""); e != nil {
 				return nil, e
 			}
 			if decisionID := strings.TrimSpace(S(result, "oracle_exception_decision_id")); decisionID != "" {
@@ -2351,7 +2387,11 @@ func (s *Store) SubmitResult(tid string, result Row, derivedConfigCandidates ...
 			}
 		}
 	}
-	if err := s.Mutate("UPDATE tasks SET status="+SQLLiteral(to)+",result_json="+SQLLiteral(JSONDumps(result))+",updated_at="+SQLLiteral(UTCNow())+" WHERE id="+SQLLiteral(tid), "task "+tid+": result "+strings.ToLower(to)); err != nil {
+	guard := ""
+	if verificationRole(S(before, "profile")) {
+		guard = " AND status=" + SQLLiteral(S(before, "status"))
+	}
+	if err := s.Mutate("UPDATE tasks SET status="+SQLLiteral(to)+",result_json="+SQLLiteral(JSONDumps(result))+",updated_at="+SQLLiteral(UTCNow())+" WHERE id="+SQLLiteral(tid)+guard, "task "+tid+": result "+strings.ToLower(to)); err != nil {
 		return nil, err
 	}
 	t, err := s.GetTask(tid)
@@ -2363,6 +2403,7 @@ func (s *Store) SubmitResult(tid string, result Row, derivedConfigCandidates ...
 }
 
 type RequestTaskOptions struct {
+	verificationRepair                bool
 	Profile, Title, Objective, Reason string
 	Blocking                          bool
 	DependsOn                         []string
@@ -2391,6 +2432,9 @@ func (s *Store) RequestTask(callerID string, o RequestTaskOptions) (Row, bool, e
 	caller, err := s.GetTask(callerID)
 	if err != nil {
 		return nil, false, err
+	}
+	if verificationRole(o.Profile) || (verificationRole(S(caller, "profile")) && !o.verificationRepair) {
+		return nil, false, errors.New("verification tasks are scheduler-owned")
 	}
 	if o.Profile == "coordinator" && S(caller, "profile") != "coordinator" {
 		return nil, false, errors.New("workers may not create coordinator tasks directly; use `praector coordinator attention`")
@@ -3336,7 +3380,10 @@ func (s *Store) UpdateCollectionTerminalState(cid string) (string, error) {
 		edges, _ = s.ListEdges(cid)
 		criticRow, _ = s.CriticRevalidationState(cid)
 	}
-	c, _ := s.GetCollection(cid)
+	c, err := s.GetCollection(cid)
+	if err != nil {
+		return "", err
+	}
 	desired := terminalStateForCollection(c, tasks, edges, open, runnable, runningSession, criticRow)
 	if S(c, "status") != desired {
 		if err = s.SetCollectionStatus(cid, desired, desired == "COMPLETE" || desired == "BLOCKED"); err != nil {

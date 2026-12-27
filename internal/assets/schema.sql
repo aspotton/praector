@@ -210,3 +210,10 @@ CREATE TABLE IF NOT EXISTS pr_plans (
   INDEX idx_pr_plans_collection (collection_id, created_at),
   INDEX idx_pr_plans_project (project_id, created_at)
 );
+
+-- Missing rows keep pre-upgrade collection semantics. New runs pin the
+-- operator's policy in the same transaction as their initial coordinator.
+CREATE TABLE IF NOT EXISTS verification_policies (
+  collection_id VARCHAR(32) PRIMARY KEY,
+  verification_level VARCHAR(16) NOT NULL
+);

@@ -734,7 +734,11 @@ func (s *Service) Run(ctx context.Context, in RunInput) (RunOutput, error) {
 		title = HumanTitle(in.Objective, 80)
 	}
 	coordObj := fmt.Sprintf("Own the initial decomposition of the new collection: %s. Consume the deterministic explore/critic preflight when present. Create durable plan_review/research/implement/review/advise tasks using praector as appropriate; request additional explore/critic work only when genuinely needed. Do not perform implementation or substantive specialist work yourself. Ensure implementation tasks are sequenced by dependencies; independent review is automatically enforced for implementation tasks.", in.Objective)
-	c, coord, e := s.store.CreateCollectionWithCoordinator(S(project, "id"), title, in.Objective, coordObj)
+	level, e := verificationLevel(ProjectConfigFromRow(project).VerificationLevel)
+	if e != nil {
+		return RunOutput{}, e
+	}
+	c, coord, e := s.store.createWithVerification(S(project, "id"), title, in.Objective, coordObj, level)
 	if e != nil {
 		return RunOutput{}, e
 	}
@@ -767,7 +771,14 @@ func (s *Service) CollectionShow(ctx context.Context, in CollectionShowInput) (C
 	c["acceptances"], _ = s.store.ListCollectionAcceptances(S(c, "id"))
 	c["pull_requests"], _ = s.store.ListCollectionPullRequests(S(c, "id"))
 	c["revisions"], _ = s.store.ListCollectionRevisions(S(c, "id"), "")
-	c["tasks"], _ = s.store.ListTasks(S(c, "id"))
+	tasks, e := s.store.ListTasks(S(c, "id"))
+	if e != nil {
+		return CollectionShowOutput{}, e
+	}
+	c["tasks"] = tasks
+	if v := verificationSummary(c, tasks); v != nil {
+		c["verification"] = v
+	}
 	c["critic_revalidation"], _ = s.store.CriticRevalidationState(S(c, "id"))
 	return CollectionShowOutput{Collection: c}, nil
 }
@@ -942,6 +953,9 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 		}
 	}
 	plan, e := w.AcceptancePlan(project, c, base)
+	if e == nil {
+		e = requireVerifiedHead(c, tasks, S(plan, "source_commit"))
+	}
 	if e != nil {
 		return CollectionPRPlanOutput{}, e
 	}
@@ -982,6 +996,9 @@ func (s *Service) CollectionPRPlan(ctx context.Context, in CollectionPRPlanInput
 		// keeps a byte-identical pr_plans row (AC3). Freshness rides in the existing
 		// gate_verdicts JSON column — pr_plans may not gain a column (schema floor).
 		applyBaseFreshnessVerdict(gv, fresh)
+		if v := verificationSummary(c, tasks); v != nil {
+			gv["verification"] = v
+		}
 		rec, pe := s.store.RecordPRPlan(PRPlanRecord{
 			ProjectID: S(project, "id"), CollectionID: S(c, "id"), HeadSHA: S(plan, "source_commit"),
 			Base: base, Remote: remote, SourceBranch: S(plan, "source_branch"),
@@ -1034,15 +1051,14 @@ type CollectionPRDeliverOutput struct {
 // privileged-delivery carve-out as `collection cleanup`'s real git writes.
 var newPRProvider = func(repo string) (PullRequestProvider, error) { return NewGitHubCLIProvider(repo) }
 
-// prPushBranch pushes sourceBranch to remote with --set-upstream, mirroring the
-// existing collection-pr push. It is a seam so delivery tests can record the push
-// target without contacting a real remote.
-var prPushBranch = func(ctx context.Context, repo, remote, branch string) error {
+// Push the exact reviewed commit even if the branch moves during provider calls.
+// Tests replace this seam with a recorder and never need an external remote.
+var prPushBranch = func(ctx context.Context, repo, remote, refspec string) error {
 	git, e := RequireBinary("git")
 	if e != nil {
 		return e
 	}
-	_, e = Run(ctx, []string{git, "-C", repo, "push", "--set-upstream", remote, branch + ":" + branch}, "", nil, "", true)
+	_, e = Run(ctx, []string{git, "-C", repo, "push", "--set-upstream", remote, refspec}, "", nil, "", true)
 	return e
 }
 
@@ -1062,6 +1078,16 @@ func (s *Service) reviewPassOnHeadSHA(w *GitWorkspace, project, collection Row, 
 	current, err := w.RefCommit(project, S(collection, "integration_branch"))
 	if err != nil {
 		return
+	}
+	if S(collection, "verification_level") != "" {
+		var tasks Rows
+		tasks, err = s.store.ListTasks(S(collection, "id"))
+		if err != nil {
+			return
+		}
+		if err = requireVerifiedHead(collection, tasks, headSHA); err != nil {
+			return
+		}
 	}
 	headMatches = current != "" && headSHA != "" && current == headSHA
 	pass = len(missing) == 0 && headMatches
@@ -1151,7 +1177,11 @@ func (s *Service) CollectionPRDeliver(ctx context.Context, in CollectionPRDelive
 		return CollectionPRDeliverOutput{}, fmt.Errorf("PR plan %s is already consumed; create a fresh plan to deliver again", in.PlanID)
 	}
 	// push the plan-pinned branch to the plan-pinned remote via the existing push path.
-	if e := prPushBranch(ctx, repo, remote, sourceBranch); e != nil {
+	refspec := sourceBranch + ":" + sourceBranch
+	if S(c, "verification_level") != "" {
+		refspec = headSHA + ":refs/heads/" + sourceBranch
+	}
+	if e := prPushBranch(ctx, repo, remote, refspec); e != nil {
 		return CollectionPRDeliverOutput{}, e
 	}
 	// provider delivery: FindForHead already ran (above), so an existing PR is
@@ -1217,7 +1247,8 @@ func (s *Service) CollectionAccept(ctx context.Context, in CollectionAcceptInput
 	if e != nil {
 		return CollectionAcceptOutput{}, e
 	}
-	if _, _, e = validateCollectionForAcceptance(s.store, c, acceptanceCandidates...); e != nil {
+	c, tasks, e := validateCollectionForAcceptance(s.store, c, acceptanceCandidates...)
+	if e != nil {
 		return CollectionAcceptOutput{}, e
 	}
 	target := in.Target
@@ -1230,6 +1261,9 @@ func (s *Service) CollectionAccept(ctx context.Context, in CollectionAcceptInput
 		return CollectionAcceptOutput{}, e
 	}
 	plan, e := w.AcceptancePlan(project, c, target)
+	if e == nil {
+		e = requireVerifiedHead(c, tasks, S(plan, "source_commit"))
+	}
 	if e != nil {
 		return CollectionAcceptOutput{}, e
 	}
