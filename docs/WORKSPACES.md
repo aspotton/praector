@@ -195,6 +195,12 @@ git status
 
 on the original checkout while a Collection runs. Implementation changes should instead be visible in the Praector task/Collection worktrees and branches.
 
+## Integrated test checkout
+
+Challenge and verify workers use detached, read-only worktrees at the pinned integration commit. The scheduler runs selected tests in a separate temporary Git clone and cleans it between checks. The original checkout and uncommitted reviewer edits cannot supply test files. Logs live at `$PRAECTOR_HOME/artifacts/<task-id>/attempt-<number>/`. This isolation is for Git state only. See [runner trust and setup](VERIFICATION.md#worker-result-and-runners).
+
+For new verified candidates, PR delivery pushes the attested SHA to the Collection branch. Direct acceptance rechecks evidence before merging the resolved source commit. A new head needs new evidence.
+
 ## Pull-request delivery
 
 For GitHub review workflows, a completed candidate should normally be published from the Collection integration branch rather than an individual Task branch:

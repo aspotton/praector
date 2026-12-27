@@ -161,3 +161,7 @@ MCP cleanup is a real filesystem/Git operation, not a plan.
 4. Report returned worktree/branch counts and verify Collection state remains durable.
 
 Never infer branch deletion or forced cleanup from a general request to “finish,” “accept,” or “tidy up.”
+
+## Investigate a verification failure
+
+Inspect the Collection, the current challenge or verify Task and its result. Compare the commit, required checks, named tests and receipts. For reproducible failures, follow the automatic implementation repair and subsequent fresh review. For an unavailable test runner, restore the environment before retrying the failed Task. Escalate an exhausted repair budget with the failing check and the expected versus observed outcome.

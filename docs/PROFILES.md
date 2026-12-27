@@ -13,6 +13,8 @@ praector profile show explore
 praector profile show critic
 praector profile show plan_review
 praector profile show advise
+praector profile show challenge
+praector profile show verify
 ```
 
 `praector profile show <profile>` prints the inherited global engineering contract first and the selected role-specific contract second.
@@ -22,12 +24,15 @@ The built-in prompt files are:
 ```text
 internal/assets/prompts/global.md
 internal/assets/prompts/coordinator.md
+internal/assets/prompts/explore.md
 internal/assets/prompts/critic.md
 internal/assets/prompts/plan_review.md
 internal/assets/prompts/research.md
 internal/assets/prompts/implement.md
 internal/assets/prompts/review.md
 internal/assets/prompts/advise.md
+internal/assets/prompts/challenge.md
+internal/assets/prompts/verify.md
 ```
 
 The global contract and role contracts are intentionally separate. The Envelope carries durable task/context/delegation mechanics and injects the global contract into every fresh attempt; the profile prompt supplies the specialized reasoning stance. This means delegated, retried, and resumed work inherits the same engineering rules without copying generic prose into each task objective.
@@ -62,6 +67,8 @@ Role prompts reinforce these rules rather than duplicating them. The coordinator
 | `research` | bounded fresh/authoritative evidence gathering with source, claim, version/date, and oracle provenance | read-only | Librarian / external-evidence lane |
 | `implement` | bounded code/file execution and self-verification | write | Sisyphus-Junior / implementation worker concept |
 | `review` | independent verification of integrated implementation | read-only | post-implementation QA/gate reviewer, not Momus |
+| `challenge` | Find counterexamples and select independent regression tests | read-only, scheduler only | adversarial reviewer |
+| `verify` | Reconcile the integrated commit with the objective and all checks | read-only, scheduler only | final verifier |
 
 The mapping is conceptual, not a dependency. Praector does not import or invoke Oh My OpenAgent.
 
@@ -153,6 +160,10 @@ An `implement` attempt cannot silently succeed by writing nothing. If it exits 0
 ## Implementation reviewer
 
 The implementation reviewer re-reads the integrated candidate rather than trusting the implementer result. It independently inspects the diff and meaningful impact surface, reruns appropriate tests, verifies relevant durable documentation when applicable, reproduces important behavior when practical, and submits `verdict: pass|fail` with evidence. It records optional adjacent improvements as non-blocking recommendations/risks rather than failing for preference. A passing review must also record the sibling-effect sweep in `impact_enumeration`: the enumeration method and an affected/unaffected disposition with evidence for every site performing the same effect (same column/state write, event emitter, state transition, or contract caller). This makes the sweep auditable and falsifiable by a human, not provably complete. Configuration keys/flags introduced by the change must name their reader path — an introduced-but-never-read knob is a blocking defect, not a style preference — while everything the change did not introduce keeps the ordinary style-is-non-blocking discipline. When `inherited_directives` are present, each must be dispositioned in `directive_dispositions` with evidence. On a post-repair review, the previously failed review is a carried dependency: the reviewer re-checks or explicitly refutes each carried finding and says which, without treating the earlier verdict as authoritative. When the diff touches a claim/readiness/artifact-floor predicate or a generation-identity resolver, the reviewer extends the sibling-effect sweep to role-identity: it enumerates every query/function answering a role-identity question (which coordinator owns a generation, latest plan_review, active attempt) and flags any whose semantics changed without the others, and it executes at least one forever-hold scenario through the authoritative `ClaimTask` seam. All role-identity queries are expected to route through the single named generation-identity helper (`isGenerationCoordinatorTitle` / `generationCoordinatorTitlePredicate`), keeping the stricter generation-coordinator variant separate; a divergent inline identity lookup is a blocker.
+
+## Challenge and verify
+
+The challenger starts without completed dependency summaries. It must give concrete hypotheses before proposing tests. The verifier reconciles prior findings with the integrated result. Both inspect assertions, branch reachability and controls, then propose exact selectors. Praector alone records execution evidence. A basic verify Task runs without OpenCode. See [integrated verification](VERIFICATION.md) for the policy matrix and JSON contract.
 
 ## Prompt composition
 

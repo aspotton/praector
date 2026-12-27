@@ -106,20 +106,18 @@ Sessions record harness/process details, but are never the durable source of tru
 
 ## Major components
 
-```text
-CLI / operator
-     │
-     ▼
-DoltStore  ◄────────────── Task Envelope compiler
-     │                            │
-     │                            ▼
-     ├────────► Scheduler ───► Harness(OpenCode)
-     │              │              │
-     │              ▼              │
-     └────────► GitWorkspace ◄──────┘
-                    │
-                    ▼
-               Git repository
+```mermaid
+flowchart TD
+    A["CLI or MCP"] --> B["Shared service"]
+    B --> C["Dolt store"]
+    C <--> D["Scheduler"]
+    D --> E["Task envelope and OpenCode"]
+    D --> F["Git workspace"]
+    E --> F
+    D --> G["Managed test runner"]
+    F -->|Pinned commit| G
+    G -->|Receipts| C
+    G --> H["Local attempt artifacts"]
 ```
 
 ### CLI — `internal/praector/cli.go`
@@ -233,49 +231,20 @@ Real-browser (CDP) access is a **default-off** project capability (`[capabilitie
 
 A normal collection follows this control flow:
 
-```text
-praector run "objective"
-        │
-        ▼
-Project resolved + preflight
-        │
-        ▼
-Collection + coordinator Task created durably
-        │
-        ▼
-Scheduler launches fresh coordinator Attempt
-        │
-        ├── Praector injects explore -> critic preflight; coordinator creates durable plan_review/research/implement/review/advise Tasks
-        │
-        └── coordinator submits result and exits
-        │
-        ▼
-Dependencies become READY as prerequisites COMPLETE
-        │
-        ▼
-Worker Attempts run in isolated worktrees
-        │
-        ▼
-Implementation checkpoint + integration
-        │
-        ▼
-Independent review (auto-created if needed)
-        │
-        ├── pass ──► COMPLETE
-        │
-        └── fail ──► repair implement Task ──► fresh durable review Task/context
-        │
-        ▼
-All graph work terminal/successful
-        │
-        ▼
-Collection COMPLETE
-        │
-        ▼
-explicit `praector collection accept`
-        │
-        ▼
-base/target branch contains accepted result
+```mermaid
+flowchart TD
+    A["Resolve project and preflight"] --> B["Create collection and pin policy"]
+    B --> C["Explore, research as needed and critique"]
+    C --> D["Plan durable work and apply required plan review"]
+    D --> E["Run ready workers in isolated worktrees"]
+    E --> F["Checkpoint and integrate"]
+    F --> G["Independent implementation review"]
+    G -->|Fail| E
+    G -->|Settled and reviewed| H["Verify integrated candidate"]
+    H -->|Repair| E
+    H -->|Exhausted| I["Blocked"]
+    H -->|Pass| J["Complete"]
+    J --> K["Explicit PR delivery or direct acceptance"]
 ```
 
 ## Dynamic delegation
@@ -330,6 +299,10 @@ Repository exploration is a distinct planning phase. For implementation Collecti
 
 
 Praector currently uses one runtime contract and a small role-based profile taxonomy:
+
+- `explore` maps the current repository in a read-only worktree.
+- `challenge` develops independent counterexamples for strict and critical candidates.
+- `verify` checks the integrated objective. Only the scheduler can stage these last two read-only roles.
 
 - `coordinator` — privileged planner and durable graph authority; read-only project files;
 - `critic` — pre-planning gap/ambiguity/scope/QA critic; read-only;
@@ -395,25 +368,23 @@ Automatic retries reuse the same durable Task until its configured Attempt budge
 
 Every completed implementation must be independently reviewed.
 
-```text
-Implement
-    │
-    ▼
-integrate candidate
-    │
-    ▼
-Review #1
-  ┌─┴─┐
- pass fail
-  │    │
-  │    └──► Repair(implement)
-  │                 │
-  │                 ▼
-  │          Fresh Review #2
-  │                 │
-  │              pass/fail
-  ▼
-COMPLETE
+```mermaid
+flowchart TD
+    A["Integrate implementation"] --> B["Independent review"]
+    B -->|Fail| C["Repair implementation"]
+    C --> A
+    B -->|Pass| D{"All tasks settled and reviewed?"}
+    D -->|No| E["Continue remaining work"]
+    D -->|Yes| F["Freeze commit and checks"]
+    F -->|Strict or critical| G["Challenge and run selected tests"]
+    F -->|Standard| H["Verify and run selected tests"]
+    G -->|Pass| H
+    G -->|Fail| I{"Under repair limit?"}
+    H -->|Fail| I
+    I -->|Yes| C
+    I -->|No| J["Blocked"]
+    F -->|Basic| K["Complete"]
+    H -->|Pass| K
 ```
 
 A review Task cannot count as complete review evidence unless its structured result contains an explicit `verdict: pass` or `verdict: fail`.
@@ -421,6 +392,10 @@ A review Task cannot count as complete review evidence unless its structured res
 Exiting a reviewer session without that structured verdict is a protocol failure, not a substantive fail verdict. Praector retries the same durable review Task first. A genuine `verdict=fail` is different: the failed review becomes terminal historical evidence, the repair implementation depends on it, and successful repair integration creates a **new durable review Task with a fresh context**. That fresh reviewer independently re-evaluates the repaired integrated candidate and verifies both the repair implementation and the original implementation it corrected. That verifier linkage is wired **deterministically in `Scheduler.ensureReview`** rather than left to the fresh reviewer: the original implementations are resolved regardless of whether the failed review records them via a `verifies` edge, a parent back-reference, or — for a coordinator-created failed review carrying only `depends_on` — the failed review's own completed `implement` dependencies, so the scheduler-created and coordinator-created shapes both converge to `COMPLETE` instead of leaving the Collection permanently `BLOCKED`. The carry adds graph edges only (never a coverage-rule relaxation), reuses the same open fresh review across a revision re-run with a stable edge count, and does not participate in the `depends_on` cycle guard. The failed review is also a hard dependency of the fresh review, so its findings/evidence are carried in the new context rather than forgotten; the fresh reviewer re-checks or refutes each carried finding, and the prior verdict itself is not authoritative. Collection terminal reconciliation therefore requires every completed implementation lineage to end in a completed passing verifier before the Collection may become `COMPLETE`. When reconciliation still yields `BLOCKED`, the holding predicate is **named rather than inferred**: one shared `collectionBlockedReason` helper projects the reason directly from the same terminal-decision cores (`terminalStateForCollection` / `implementationsMissingPassingReviewFromRows`) and emits a `COVERAGE_GAP`/`OPEN_REVISIONS`/`CRITIC_STALE`/`DELIVERY_POLICY` payload (with the offending implementation ids) into `status`/`collection show` and the stuck-floor attention, so an operator reads *why* the graph is held without a speculative guess or raw Dolt SQL (repair `verifies` carries are readable via `praector graph --edges`). A `COVERAGE_GAP` caused by a **passing** coordinator-planned review whose only link is a plain `depends_on` (no failed parent, so `ensureReview` wrote no `verifies` edge) is not left to that named-only state: `Store.RequestTask` / `Store.AddDependency` attach the verifies edge at creation and `Scheduler.backfillPlannedReviewCarryEdges` heals any such edge the daemon missed (one `PLANNED_REVIEW_CARRIED` event per carrying review), both graph-edge-only and never widening the coverage rule. Task-tree depth accounting is likewise explicit: `max_task_depth` is consumed **only** at the worker/coordinator request-seam delegation checks (`Store.RequestTask` / `Store.RequestCoordinatorAttention`, both via one `requestSeamTaskDepth` definition), while scheduler-staged planning scaffolding flows through `CreateTask` with an explicit `Depth` and is deliberately excluded so a late legitimate repair stays creatable; there is no separate depth knob.
 
 Historical failed reviews remain visible for provenance; they do not permanently poison acceptance once a fresh post-repair review proves the corrected lineage. Protocol-broken reviewer replacements still use same-role supersession and preserve prerequisite/verification lineage.
+
+### Final candidate
+
+[Integrated verification](VERIFICATION.md) follows the existing implementation coverage, delivery and critic checks. A missing gate keeps a settled Collection running until the scheduler stages the next Task. A fresh implementation, review or mandatory QA change invalidates prior evidence. The terminal predicate and delivery paths share `decideVerification`. A live Git lookup at the delivery boundary must agree with the recorded SHA. New PR pushes use the pinned object as the source of the refspec. Direct acceptance merges the resolved object after rechecking it.
 
 ## Gate traceability
 
@@ -460,7 +435,7 @@ See [WORKSPACES.md](WORKSPACES.md).
 A `COMPLETE` Collection is an acceptance-grade reviewed candidate. Publishing that candidate as a pull request and accepting it into a base branch are separate lifecycle actions:
 
 ```text
-Collection COMPLETE
+Verified Collection COMPLETE
       │
       ├── praector collection pr ──> durable pr_plans row (plan) ──> praector collection pr deliver ──> external PR + COLLECTION_PR_DELIVERED event
       │   (plan step; validates, builds copy, pins every delivery pointer) (execute step; consumes the plan once, pushes, creates/updates the PR)
@@ -479,7 +454,7 @@ PR delivery always uses the Collection integration branch as the head. Task bran
 Collection COMPLETE
       │
       ├── inspect / diff / dry-run
-      ├── defect found -> `praector collection revise` -> RUNNING -> repaired + freshly reviewed -> COMPLETE
+      ├── defect found -> `praector collection revise` -> RUNNING -> repaired + freshly reviewed -> reverified -> COMPLETE
       ▼
 praector collection accept
       │

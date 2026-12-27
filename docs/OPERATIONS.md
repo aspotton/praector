@@ -134,6 +134,7 @@ default = "opencode"
 command = "/path/to/opencode"
 
 [models]
+explore = ""
 coordinator = ""
 critic = ""
 plan_review = ""
@@ -141,6 +142,11 @@ research = ""
 implement = ""
 review = ""
 advise = ""
+challenge = ""
+verify = ""
+
+[verification]
+level = "auto"
 
 [limits]
 max_task_depth = 8
@@ -164,6 +170,8 @@ research = "local/qwen-fast"
 implement = "local/qwen-code"
 review = "local/qwen-reasoning"
 advise = "local/qwen-reasoning"
+challenge = "local/qwen-reasoning"
+verify = "local/qwen-reasoning"
 ```
 
 Project commands sync marker configuration into durable Project state.
@@ -173,6 +181,10 @@ A `[capabilities]` block may also set `current_external_research`, `browser`, an
 (default `true`) gates the once-per-Collection origin base refresh described in
 **Base freshness (origin fetch at Collection start)** below, with a `PRAECTOR_BASE_FETCH`
 environment override that wins over the file.
+
+### Verification on new submissions
+
+The scheduler freezes `[verification]` when the Collection starts. Choose `auto` (default), `basic`, `standard`, `strict` or `critical`. The [policy and runner guide](VERIFICATION.md) explains risk escalation, exact selectors, the optional project adapter and the trust boundary. Confirm the daemon can run the project's toolchain in a clean checkout. Existing Collections keep their original behavior.
 
 ## Preflight
 
@@ -1170,6 +1182,8 @@ coordinator
   -> plan_review
   -> implement
   -> review
+  -> challenge (critical)
+  -> verify (critical)
 ```
 
 If the coordinator already created suitable gates, Praector reuses them. While a coordinator is still active, deterministic policy does **not** auto-create a competing `Policy plan review`; the claim-time write barrier keeps implementation unclaimable while the coordinator publishes its final blocking review. If planning terminates without a required plan review, the scheduler then creates the fallback policy review and gates pending/ready implementation tasks. A failed plan review uses the normal durable coordinator-repair loop. Inspect the computed policy with:
@@ -1237,6 +1251,10 @@ Fixes, in resolver precedence order:
 
 On `windows-arm64` there is no bundled Dolt (upstream ships no such asset), so
 that platform relies on a `PATH` Dolt until one exists.
+
+### Integrated verification failure
+
+Inspect `praector collection show COL-ID`, then `praector result show T-ID`. Look for the gate's commit, required checks and receipts. The daemon stores JSON logs in `$PRAECTOR_HOME/artifacts/<task-id>/attempt-<number>/`. A failed selector or missing test can trigger an implementation repair. For a failed Task caused by missing tooling, correct the daemon environment first and run `praector task retry T-ID --reason "Runner restored"`. A completed negative verdict instead enters bounded repair. After two automatic repairs, inspect the last findings and resolve the remaining work through the coordinator. Never hand-edit receipts.
 
 ### Reviewer exits without a structured verdict
 

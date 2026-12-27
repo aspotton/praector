@@ -658,7 +658,7 @@ func TestAcceptanceReadinessSweepIssuesOneBatchPerCollection(t *testing.T) {
 	if n := countSQLMatching(t, logPath, "FROM task_edges e JOIN tasks t ON t.id=e.from_task_id WHERE e.to_task_id="); n != 0 {
 		t.Fatalf("the per-BFS-node ancestry read must be gone from the sweep, got %d invocations", n)
 	}
-	batches := countSQLMatching(t, logPath, "FROM collections WHERE id IN")
+	batches := countSQLMatching(t, logPath, collectionSelect+"IN ")
 	if batches != 1 {
 		t.Fatalf("a sweep of one collection must issue exactly one batched snapshot read, got %d", batches)
 	}
@@ -708,7 +708,7 @@ func TestAcceptanceReadinessSweepOverNCollectionsIssuesNBatches(t *testing.T) {
 	for _, cid := range cids {
 		sched.observeAcceptanceReadiness(cid)
 	}
-	if got := countSQLMatching(t, logPath, "FROM collections WHERE id IN"); got != len(cids) {
+	if got := countSQLMatching(t, logPath, collectionSelect+"IN "); got != len(cids) {
 		t.Fatalf("a sweep over %d settled collections must issue exactly %d batched reads, got %d", len(cids), len(cids), got)
 	}
 	if got := countSQLOperations(t, logPath); got != len(cids) {

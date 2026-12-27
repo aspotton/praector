@@ -12,6 +12,8 @@ Roadmap: [`../ROADMAP.md`](../ROADMAP.md)
 | Document | Purpose |
 | --- | --- |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | System boundaries, components, invariants, lifecycle, extension points |
+| [`VERIFICATION.md`](VERIFICATION.md) | Integrated checks, risk levels, runner setup, evidence and repair cycle |
+
 | [`PROFILES.md`](PROFILES.md) | Runtime role map, prompt locations, and OMO-inspired design mapping |
 | [`AGENT_PROTOCOL.md`](AGENT_PROTOCOL.md) | Task Envelope, delegation, structured result contract |
 | [`CLI.md`](CLI.md) | Current command/flag reference and examples |
@@ -53,6 +55,8 @@ Useful source anchors:
 
 - CLI: `internal/praector/cli.go`, `cmd/praector/main.go`
 - state/schema: `internal/praector/store.go`, `internal/assets/schema.sql`
+- Integrated plans, decisions and runners live in `internal/praector/verification.go`, `verification_gate.go` and `probes.go`.
+
 - scheduler/recovery/review: `internal/praector/scheduler.go`
 - deterministic planning policy: `internal/praector/policy.go`
 - runtime prompts: `internal/assets/prompts/*.md`

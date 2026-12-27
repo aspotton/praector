@@ -6,6 +6,10 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Added risk-based verification for new implementation Collections. Independent challenge and final verification use the integration commit, named Go, pytest or project tests, scheduler-recorded results and up to two automatic repair cycles. Existing Collections keep their previous rules.
+- Added numeric boundary and downstream parameter checks, paired corruption and equivalence controls, mandatory QA coverage, explicit external oracle identity and reusable project guidance from failures.
+- Added a verification summary to Collection inspection and PR plans. PR delivery and direct acceptance check the verified commit. Updated role contracts, operating instructions, diagrams and regression coverage.
+
 ## [0.4.2] - 2026-12-22
 
 - **Fixed** a zombie-process leak when the daemon runs as container PID 1 (resolves issue #12).

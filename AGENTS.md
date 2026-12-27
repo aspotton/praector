@@ -60,6 +60,10 @@ Preserve these unless the change explicitly redesigns them and updates the archi
 - External PRs use the Collection integration branch as the head; never publish an individual Task branch as the Collection PR boundary.
 - Safe acceptance is fast-forward-only by default.
 
+### Integrated verification
+
+Keep [verification policy and runner documentation](docs/VERIFICATION.md) synchronized with the embedded contracts and lifecycle charts. New submissions pin policy through the shared service. Preserve existing Collections without policy rows. The scheduler owns challenge and verify Tasks, test execution and durable receipts. Keep `decideVerification` pure over the batched snapshot. Never release a pending, failed or stale candidate through status, acceptance or PR delivery. Preserve ordinary implementation review for every repair. Test real selection, skipped tests, rejected receipts, repair bounds and invalidation after a revision.
+
 ## Repository map
 
 ```text

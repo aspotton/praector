@@ -868,3 +868,9 @@ Future performance work must update this document in the same change with:
 6. a status update in the results tracker.
 
 When documentation and source/tests disagree, source/tests are authoritative and the documentation must be corrected in the same change.
+
+## Integrated verification costs
+
+Collection reads join the pinned policy in the existing query. Reconciliation and acceptance readiness reuse batched Task rows. The one-batch assertions in `ancestry_rows_test.go` still apply. Settled implementations add a digest over reviewed results and mandatory QA. The scheduler computes the diff when staging a new plan. The challenger and verifier share that plan.
+
+Measure the added work separately from historical daemon timings. Basic invokes no additional model or tests. Standard runs one verifier and strict or critical runs a challenger and verifier. Each non-basic gate uses a temporary clone and one execution per required selector, stopping at the first failure. A proposal has one test budget shared across its selectors. Automatic repairs can repeat the cycle twice. Earlier benchmarks predate this feature.

@@ -4,6 +4,10 @@ Praector is usable today as a local, durable control plane for delegated agent w
 
 This roadmap describes direction, not guaranteed release dates. Items move only after they have durable tests and, where appropriate, real black-box validation.
 
+## Integrated verification follow-up
+
+[Collection verification](docs/VERIFICATION.md) now runs named tests and records evidence on the integration commit. Track real-world false positives from numeric heuristics, missed downstream constraints and additional runner needs. Compare defect detection and time spent at each level before extending automatic escalation.
+
 ## 1. Public-repository and general-use hardening
 
 ### Release and repository readiness
