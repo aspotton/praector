@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -27,17 +28,18 @@ type Probe struct {
 }
 type Receipt struct {
 	Probe
-	Commit   string `json:"commit"`
-	Attempt  string `json:"attempt"`
-	Exit     *int   `json:"exit_code"`
-	Status   string `json:"status"`
-	Artifact string `json:"artifact"`
-	Digest   string `json:"sha256"`
+	Hypothesis *Hypothesis `json:"hypothesis,omitempty"`
+	Commit     string      `json:"commit"`
+	Attempt    string      `json:"attempt"`
+	Exit       *int        `json:"exit_code"`
+	Status     string      `json:"status"`
+	Artifact   string      `json:"artifact"`
+	Digest     string      `json:"sha256"`
 }
 
 var (
-	goTarget      = regexp.MustCompile(`^(\.|\./[a-zA-Z0-9_./-]+)::(Test[A-Za-z0-9_]+)$`)
-	pyTarget      = regexp.MustCompile(`^[a-zA-Z0-9_./][a-zA-Z0-9_./-]*\.py::(?:[a-zA-Z0-9_]+::)?test_[a-zA-Z0-9_]+$`)
+	goTarget      = regexp.MustCompile(`^(\.|\./[a-zA-Z0-9_./-]+)::(Test[A-Za-z0-9_]+(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)$`)
+	pyTarget      = regexp.MustCompile(`^[a-zA-Z0-9_./][a-zA-Z0-9_./-]*\.py::(?:[a-zA-Z0-9_]+::)?test_[a-zA-Z0-9_]+(?:\[[a-zA-Z0-9_.-]+\])?$`)
 	projectTarget = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 )
 
@@ -68,7 +70,12 @@ func verificationNotes(raw any) bool {
 	return true
 }
 
-func proposedChecks(t, r Row) ([]Probe, error) {
+type proposal struct {
+	probes     []Probe
+	hypotheses map[string]*Hypothesis
+}
+
+func proposedChecks(t, r Row) (*proposal, error) {
 	plan, err := taskVerificationPlan(t)
 	if err != nil {
 		return nil, err
@@ -88,8 +95,13 @@ func proposedChecks(t, r Row) ([]Probe, error) {
 	if plan.Level == "basic" {
 		return nil, errors.New("basic documentation check is scheduler-only")
 	}
-	if S(t, "profile") == "challenge" && !verificationNotes(r["hypotheses"]) {
-		return nil, errors.New("challenge requires independent hypotheses")
+	return passingProposal(t, plan, r)
+}
+
+func passingProposal(t Row, plan VerificationPlan, r Row) (*proposal, error) {
+	hypotheses, err := challengeEvidence(t, plan, r)
+	if err != nil {
+		return nil, err
 	}
 	var probes []Probe
 	d := json.NewDecoder(strings.NewReader(JSONDumps(r["probes"])))
@@ -97,18 +109,48 @@ func proposedChecks(t, r Row) ([]Probe, error) {
 	if err := d.Decode(&probes); err != nil {
 		return nil, fmt.Errorf("verification probes: %w", err)
 	}
-	if err := validateChecks(plan, probes); err != nil {
+	all, err := reviewedCoverage(plan, S(t, "profile"), r, probes)
+	if err != nil {
 		return nil, err
 	}
-	return probes, nil
+	if len(probes) == 0 {
+		return nil, errors.New("verification requires a fresh execution")
+	}
+	if err := validateChecks(plan, all); err != nil {
+		return nil, err
+	}
+	q := &proposal{probes: all, hypotheses: hypotheses}
+	if err := q.validateRevisions(S(t, "profile"), plan); err != nil {
+		return nil, err
+	}
+	q.probes = probes
+	if _, err := probeBatches(plan, r, probes); err != nil {
+		return nil, err
+	}
+	return q, nil
 }
 
 func validateChecks(plan VerificationPlan, probes []Probe) error {
 	seen := map[string]bool{}
 	targets := map[string]string{}
+	claims := map[string]string{}
+	parents := map[string]string{}
 	for _, p := range probes {
 		if plan.Checks[p.Check] == "" || seen[p.Check] || !p.valid() {
 			return fmt.Errorf("unknown, duplicate or invalid verification probe %q", p.Check)
+		}
+		if plan.Contract >= distinctContract {
+			key, ancestors := p.selection()
+			if prev := firstNonEmpty(claims[key], parents[key]); prev != "" {
+				return fmt.Errorf("overlapping selectors for %s and %s: choose distinct named cases", prev, p.Check)
+			}
+			for _, parent := range ancestors {
+				if prev := claims[parent]; prev != "" {
+					return fmt.Errorf("overlapping selectors for %s and %s: choose distinct named cases", prev, p.Check)
+				}
+				parents[parent] = p.Check
+			}
+			claims[key] = p.Check
 		}
 		seen[p.Check] = true
 		targets[p.Check] = p.Runner + ":" + p.Target
@@ -124,42 +166,32 @@ func validateChecks(plan VerificationPlan, probes []Probe) error {
 	return nil
 }
 
+// A whole test includes all its subcases. Never count an ancestor and a
+// descendant as independent executions, regardless of their proposal order.
+func (p Probe) selection() (string, []string) {
+	if p.Runner == "project" {
+		return "project:" + p.Target, nil
+	}
+	file, name, _ := strings.Cut(p.Target, "::")
+	file = path.Clean(file)
+	if IsWindows() {
+		file = strings.ToLower(file)
+	}
+	base := p.Runner + ":" + file + "::"
+	var ancestors []string
+	for i, c := range name {
+		if c == '/' || c == '[' {
+			ancestors = append(ancestors, base+name[:i])
+		}
+	}
+	return base + name, ancestors
+}
+
 // Test protocols require a positive selection signal. Zero exits alone
 // (including 'no tests to run') can never produce successful receipts.
 func probePassed(p Probe, output []byte) bool {
-	if p.Runner == "go" {
-		name := goTarget.FindStringSubmatch(p.Target)[2]
-		pass := false
-		for _, line := range bytes.Split(output, []byte("\n")) {
-			var event struct{ Action, Test string }
-			if json.Unmarshal(line, &event) != nil {
-				continue
-			}
-			if event.Action == "skip" || event.Action == "fail" {
-				return false
-			}
-			if event.Test == name && event.Action == "pass" {
-				pass = true
-			}
-		}
-		return pass
-	}
-	if p.Runner == "pytest" {
-		pass := false
-		for _, line := range strings.Split(string(output), "\n") {
-			if strings.HasPrefix(line, "PASSED "+p.Target) {
-				suffix := strings.TrimPrefix(line, "PASSED "+p.Target)
-				if suffix == "" || strings.HasPrefix(suffix, "[") {
-					pass = true
-				}
-			}
-			if strings.HasPrefix(line, "SKIPPED ") || strings.HasPrefix(line, "XFAIL ") || strings.HasPrefix(line, "XPASS ") {
-				return false
-			}
-		}
-		return pass
-	}
-	return strings.TrimSpace(string(output)) == "PASS "+p.Target
+	status, _ := probeBatch{0}.outcome([]Probe{p}, output, 0)
+	return status == "passed"
 }
 
 func (p Probe) command(cfg GlobalConfig, pid string) ([]string, error) {
@@ -169,7 +201,11 @@ func (p Probe) command(cfg GlobalConfig, pid string) ([]string, error) {
 	switch p.Runner {
 	case "go":
 		m := goTarget.FindStringSubmatch(p.Target)
-		return []string{"go", "test", "-json", "-count=1", "-run", "^" + m[2] + "$", m[1]}, nil
+		parts := strings.Split(m[2], "/")
+		for i, part := range parts {
+			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+		}
+		return []string{"go", "test", "-json", "-count=1", "-run", strings.Join(parts, "/"), m[1]}, nil
 	case "pytest":
 		return []string{"python3", "-m", "pytest", "-o", "addopts=", "-p", "no:cacheprovider", "--color=no", "-rA", "-q", p.Target}, nil
 	default:
@@ -246,7 +282,7 @@ func executeProbe(ctx context.Context, argv []string, cwd string) (int, []byte, 
 	return cmd.ProcessState.ExitCode(), out.Bytes(), stderr.Bytes(), err
 }
 
-func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe) ([]Receipt, error) {
+func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypotheses map[string]*Hypothesis) ([]Receipt, error) {
 	pid, tid, aid, head := S(project, "id"), S(task, "id"), S(attempt, "id"), S(task, "base_commit")
 	dest := s.Cfg.ArtifactsDir(tid, I(attempt, "attempt_no"))
 	if err := os.MkdirAll(dest, 0700); err != nil {
@@ -268,8 +304,22 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe) ([]Rec
 	if _, err = Run(ctx, []string{git, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--", repo, cwd}, tmp, nil, "", true); err != nil {
 		return nil, err
 	}
+	var plan VerificationPlan
+	if S(task, "reason") != "" {
+		plan, err = taskVerificationPlan(task)
+		if err != nil {
+			return nil, err
+		}
+	}
+	batches, err := probeBatches(plan, M(task, "result"), probes)
+	if err != nil {
+		return nil, err
+	}
+	// Partial failures return only executed evidence, with the failed
+	// selector last. Successful results retain original proposal order.
 	var receipts []Receipt
-	for i, p := range probes {
+	ordered := make([]Receipt, len(probes))
+	for _, batch := range batches {
 		if ctx.Err() != nil {
 			return receipts, ctx.Err()
 		}
@@ -279,28 +329,41 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe) ([]Rec
 		if _, err = Run(ctx, []string{git, "clean", "-ffdxq"}, cwd, nil, "", true); err != nil {
 			return receipts, err
 		}
-		cmd, e := p.command(s.Cfg, pid)
+		cmd, e := batch.command(probes, s.Cfg, pid)
 		if e != nil {
 			return receipts, e
 		}
 		code, out, stderr, runErr := executeProbe(ctx, cmd, cwd)
-		status := "failed"
-		if p.Runner == "pytest" && (code == 2 || code == 3 || bytes.Contains(stderr, []byte("No module named pytest"))) {
-			status = "unavailable"
-		}
-		if runErr != nil && code == 0 {
-			status = "unavailable"
-		} else if runErr == nil && code == 0 && probePassed(p, out) {
-			status = "passed"
-		} else if runErr == nil && code == 0 {
-			status = "unconfirmed"
-		} else if ctx.Err() != nil {
+		first := probes[batch[0]]
+		status, index := "unavailable", -1
+		var exitErr *exec.ExitError
+		switch {
+		case ctx.Err() != nil:
 			status = "timeout"
-		} else if code < 0 {
-			status = "unavailable"
+		case runErr == nil || errors.As(runErr, &exitErr):
+			// A start, pipe or output-limit error invalidates even a
+			// partial log containing a named failure.
+			status, index = batch.outcome(probes, out, code)
 		}
-		log := fmt.Sprintf("probe-%03d.json", i+1)
-		record := Row{"command": cmd, "probe": p, "exit_code": code, "status": status, "stdout": string(out), "stderr": string(stderr), "commit": head, "attempt": aid}
+		log := fmt.Sprintf("probe-%03d.json", batch[0]+1)
+		record := Row{"command": cmd, "exit_code": code, "status": status, "stdout": string(out), "stderr": string(stderr), "commit": head, "attempt": aid}
+		if len(batch) == 1 {
+			record["probe"] = first
+			if h := hypotheses[first.Check]; h != nil {
+				record["hypothesis"] = h
+			}
+		} else {
+			var members []Probe
+			var claims []*Hypothesis
+			for _, idx := range batch {
+				p := probes[idx]
+				members = append(members, p)
+				if h := hypotheses[p.Check]; h != nil {
+					claims = append(claims, h)
+				}
+			}
+			record["probes"], record["hypotheses"] = members, claims
+		}
 		if runErr != nil {
 			record["error"] = runErr.Error()
 		}
@@ -308,10 +371,22 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe) ([]Rec
 		if e = os.WriteFile(filepath.Join(dest, log), raw, 0600); e != nil {
 			return receipts, e
 		}
-		receipts = append(receipts, Receipt{p, head, aid, &code, status, log, fmt.Sprintf("%x", sha256.Sum256(raw))})
+		digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 		if status != "passed" {
-			return receipts, fmt.Errorf("%s: %s %s %s (exit %d), inspect %s", p.Check, p.Runner, p.Target, status, code, filepath.Join(dest, log))
+			if index < 0 {
+				return receipts, fmt.Errorf("verification batch %s (exit %d), inspect %s", status, code, filepath.Join(dest, log))
+			}
+			batch = probeBatch{index}
+		}
+		for _, idx := range batch {
+			p := probes[idx]
+			x := Receipt{Probe: p, Hypothesis: hypotheses[p.Check], Commit: head, Attempt: aid, Exit: &code, Status: status, Artifact: log, Digest: digest}
+			receipts = append(receipts, x)
+			ordered[idx] = x
+			if status != "passed" {
+				return receipts, fmt.Errorf("%s: %s %s %s (exit %d), inspect %s", p.Check, p.Runner, p.Target, status, code, filepath.Join(dest, log))
+			}
 		}
 	}
-	return receipts, nil
+	return ordered, nil
 }

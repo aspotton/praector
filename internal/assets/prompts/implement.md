@@ -76,3 +76,7 @@ These rules apply only if `PRAECTOR_CDP_URL` is present in your environment; whe
 - Before claiming completion on a UI-visible change, render it, screenshot it, look at it, and fix what is visibly wrong within this same attempt; a before/after artifact pair under `PRAECTOR_ARTIFACT_DIR` is the cheapest evidence that this loop actually ran. In-attempt iteration is far cheaper than a repair generation.
 
 Include committed, individually selectable regression tests for integrated verification. Exercise the public path at each relevant limit minus one, at the limit and plus one, including optional context and fallback. When writing a checker, test the checker with separate corruption and equivalent-representation tests. Report exact selectors and what each asserts. For repairs, reproduce the reported failure first and retain the regression.
+
+For integrated revision work, preserve previously failing selectors. Provide a regression for each finding. Add separate cases for high-impact variants, legitimate inputs near a rejection and alternate modes on shared paths where applicable. Record the pre-fix failure when reproducible. Explain any unavailable baseline. For concurrency, synchronize overlapping operations and assert the contested outcome.
+
+Plan distinct committed tests or named cases for each applicable integrated check. Show actual overlap using synchronization, include same-batch and cross-request duplicates, and exercise alternate modes of shared readers where relevant. Check effective limits in their real units.

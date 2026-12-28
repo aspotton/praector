@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"reflect"
 	"strings"
 )
 
@@ -30,29 +30,38 @@ func verifiedResult(t Row, p VerificationPlan) bool {
 	if p.Level == "basic" {
 		return S(t, "profile") == "verify" && B(r, "scheduler_only") && len(p.Checks) == 0
 	}
-	if S(t, "profile") == "challenge" && !verificationNotes(r["hypotheses"]) {
+	proposal, err := passingProposal(t, p, r)
+	if err != nil {
 		return false
 	}
 	var receipts []Receipt
-	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(p.Checks) {
+	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(proposal.probes) {
 		return false
 	}
-	var proposed []Probe
-	if json.Unmarshal([]byte(JSONDumps(r["probes"])), &proposed) != nil {
+	batches, err := probeBatches(p, r, proposal.probes)
+	if err != nil {
 		return false
 	}
-	var probes []Probe
+	for _, b := range batches {
+		for _, i := range b {
+			if receipts[i].Artifact != fmt.Sprintf("probe-%03d.json", b[0]+1) || receipts[i].Digest != receipts[b[0]].Digest {
+				return false
+			}
+		}
+	}
 	for i, x := range receipts {
 		digest, e := hex.DecodeString(x.Digest)
 		if e != nil || len(digest) != 32 || x.Commit != p.Head || x.Attempt != S(r, "attempt_id") {
 			return false
 		}
-		if x.Artifact != fmt.Sprintf("probe-%03d.json", i+1) || x.Status != "passed" || x.Exit == nil || *x.Exit != 0 {
+		if x.Status != "passed" || x.Exit == nil || *x.Exit != 0 {
 			return false
 		}
-		probes = append(probes, x.Probe)
+		if x.Probe != proposal.probes[i] || !reflect.DeepEqual(x.Hypothesis, proposal.hypotheses[x.Check]) {
+			return false
+		}
 	}
-	return validateChecks(p, probes) == nil && slices.Equal(probes, proposed)
+	return true
 }
 
 func decideVerification(c Row, tasks Rows) (d verificationDecision) {
@@ -102,12 +111,17 @@ func decideVerification(c Row, tasks Rows) (d verificationDecision) {
 		}
 	} else if d.verified != nil {
 		p, _ := taskVerificationPlan(d.verified)
-		if p.needsChallenge() && S(d.challenge, "reason") != S(d.verified, "reason") {
+		if p.needsChallenge() && !matchingChallenge(d.challenge, p) {
 			d.blocked = "missing matching independent challenge"
 		}
 	}
 	return
 }
+func matchingChallenge(challenge Row, verify VerificationPlan) bool {
+	plan, err := verifierPlan(challenge)
+	return err == nil && reflect.DeepEqual(plan, verify)
+}
+
 func requireVerifiedHead(c Row, tasks Rows, head string) error {
 	d := decideVerification(c, tasks)
 	if d.blocked != "" {
@@ -133,7 +147,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 	if d.failed != nil {
 		failed := S(d.failed, "id")
 		r := M(d.failed, "result")
-		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
+		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. Provide a named regression per finding. Preserve failed selectors. Add independent variations, valid controls and alternate callers as the risk warrants. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
 		_, _, err = s.Store.RequestTask(failed, RequestTaskOptions{verificationRepair: true, Profile: "implement", Title: "Repair verification failure " + failed, Objective: obj, Reason: "Integrated candidate failed verification", DependsOn: []string{failed}, WorkspaceMode: "collection", Limits: s.limits(project)})
 		return err
 	}
@@ -150,7 +164,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 	role := "verify"
 	var plan VerificationPlan
 	if d.challenge != nil {
-		plan, err = taskVerificationPlan(d.challenge)
+		plan, err = verifierPlan(d.challenge)
 		if err != nil {
 			return err
 		}
@@ -176,7 +190,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 			role = "challenge"
 		}
 	}
-	_, _, err = s.Store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: role, Title: ProfileTitles[role] + " (" + plan.Level + ")", Objective: fmt.Sprintf("%s for the original collection objective. Exercise every verification_plan check on %s (generation %s).", ProfileTitles[role], head, d.generation), Reason: JSONDumps(plan), WorkspaceMode: "collection", BaseCommit: head, DependsOn: deps, AllowDedupe: true})
+	_, _, err = s.Store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: role, Title: ProfileTitles[role] + " (" + plan.Level + ")", Objective: fmt.Sprintf("%s for the original collection objective. Account for every verification_plan check on %s (generation %s).", ProfileTitles[role], head, d.generation), Reason: JSONDumps(plan), WorkspaceMode: "collection", BaseCommit: head, DependsOn: deps, AllowDedupe: true})
 	return err
 }
 
@@ -197,14 +211,14 @@ func (s *Scheduler) finishVerification(project, task, attempt Row, cleanExit boo
 	if err == nil && plan.Level == "basic" {
 		r = Row{"status": "complete", "verdict": "pass", "scheduler_only": true, "summary": "Basic policy retained independent implementation review. No additional tests executed."}
 	} else if err == nil {
-		var probes []Probe
-		probes, err = proposedChecks(task, r)
-		if err == nil && len(probes) > 0 {
+		var proposal *proposal
+		proposal, err = proposedChecks(task, r)
+		if err == nil && proposal != nil {
 			var rs []Receipt
-			rs, err = s.runProbes(project, task, attempt, probes)
+			rs, err = s.runProbes(project, task, attempt, proposal.probes, proposal.hypotheses)
 			if err != nil && len(rs) > 0 {
 				last := rs[len(rs)-1]
-				if last.Status == "failed" || last.Status == "unconfirmed" {
+				if last.Status == "failed" {
 					r["verdict"] = "fail"
 					r["summary"] = err.Error()
 					r["findings"] = []string{fmt.Sprintf("%s. Scenario: %s. Expected: %s", err, last.Scenario, last.Expected)}
@@ -290,6 +304,13 @@ func verificationSummary(c Row, tasks Rows) Row {
 	case d.verified != nil:
 		r["state"] = "passed"
 		gate = d.verified
+		verifiedPlan, _ := taskVerificationPlan(gate)
+		n := len(Slice(M(gate, "result"), "receipts"))
+		if rs, ok := M(gate, "result")["receipts"].([]Receipt); ok {
+			n = len(rs)
+		}
+		r["verifier_executions"] = n
+		r["reviewed_from_challenge"] = len(verifiedPlan.Checks) - n
 	case S(gate, "status") == TaskFailed:
 		r["state"] = "failed"
 	}

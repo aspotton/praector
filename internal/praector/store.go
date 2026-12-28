@@ -217,6 +217,17 @@ func (s *Store) QueryMany(queries ...string) ([]Rows, error) {
 }
 
 func (s *Store) mutateLocked(q string) error {
+	// A multi-finding verification result can exceed the OS single-argument
+	// limit. Use the bootstrap script transport for large writes. Leave room
+	// for Windows command-line quoting, even with densely quoted JSON.
+	const inlineSQLBytes = 12 << 10
+	if len(q) > inlineSQLBytes {
+		if !strings.HasSuffix(strings.TrimSpace(q), ";") {
+			q += ";"
+		}
+		_, err := s.run([]string{s.Dolt, "sql"}, q+"\n", true)
+		return err
+	}
 	_, err := s.run([]string{s.Dolt, "sql", "-q", q}, "", true)
 	return err
 }
@@ -1496,13 +1507,16 @@ func (s *Store) RequestCollectionRevision(cid, reason string) (Row, Row, error) 
 	tid := MakeID("T")
 	now := UTCNow()
 	obj := fmt.Sprintf("Operator acceptance rejected completed collection %s. This is a mandatory revision, not a non-blocking suggestion. Operator reason: %s\n\nInspect the current integrated candidate and prior task/review results. Create the smallest bounded repair implementation work that directly resolves the operator reason, with executable regression coverage where practical. Do not merely document or downgrade the reported defect when it conflicts with the collection objective. Ensure repaired write work receives a fresh independent review. If the requested correction cannot be satisfied without changing the collection objective, submit a failed coordinator result explaining why.", cid, reason)
+	if level := S(c, "verification_level"); level != "" && level != "basic" {
+		obj += " Plan a regression per finding. Add a neighboring case for high-impact failures, a positive control for rejection or deduplication, and a second caller for shared paths. Preserve concrete pre-fix evidence."
+	}
 	key := DedupeKey("coordinator", obj)
 	rp := JSONDumps(Row{"revision_id": rid, "reason": reason, "coordinator_task_id": tid})
-	tp := JSONDumps(Row{"profile": "coordinator", "title": "Acceptance revision", "reason": reason})
+	tp := JSONDumps(Row{"profile": "coordinator", "title": acceptanceRevisionTitle, "reason": reason})
 	revEvt := MakeID("EVT")
 	taskEvt := MakeID("EVT")
 	err = s.withLock(func() error {
-		q := fmt.Sprintf("INSERT INTO collection_revisions (id,project_id,collection_id,reason,status,coordinator_task_id,created_at) VALUES (%s,%s,%s,%s,'OPEN',%s,%s);INSERT INTO tasks (id,project_id,collection_id,parent_task_id,requested_by_task_id,profile,title,objective,reason,status,priority,depth,workspace_mode,base_commit,dedupe_key,created_at,updated_at) VALUES (%s,%s,%s,NULL,NULL,'coordinator','Acceptance revision',%s,%s,'READY',50,0,'collection',NULL,%s,%s,%s);UPDATE collections SET status='RUNNING',updated_at=%s WHERE id=%s;INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,%s,NULL,'COLLECTION_REVISION_REQUESTED',%s,%s);INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,%s,NULL,'TASK_CREATED',%s,%s)", SQLLiteral(rid), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(reason), SQLLiteral(tid), SQLLiteral(now), SQLLiteral(tid), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(obj), SQLLiteral(reason), SQLLiteral(key), SQLLiteral(now), SQLLiteral(now), SQLLiteral(now), SQLLiteral(cid), SQLLiteral(revEvt), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(tid), SQLLiteral(rp), SQLLiteral(now), SQLLiteral(taskEvt), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(tid), SQLLiteral(tp), SQLLiteral(now))
+		q := fmt.Sprintf("INSERT INTO collection_revisions (id,project_id,collection_id,reason,status,coordinator_task_id,created_at) VALUES (%s,%s,%s,%s,'OPEN',%s,%s);INSERT INTO tasks (id,project_id,collection_id,parent_task_id,requested_by_task_id,profile,title,objective,reason,status,priority,depth,workspace_mode,base_commit,dedupe_key,created_at,updated_at) VALUES (%s,%s,%s,NULL,NULL,'coordinator',%s,%s,%s,'READY',50,0,'collection',NULL,%s,%s,%s);UPDATE collections SET status='RUNNING',updated_at=%s WHERE id=%s;INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,%s,NULL,'COLLECTION_REVISION_REQUESTED',%s,%s);INSERT INTO events (id,project_id,collection_id,task_id,attempt_id,event_type,payload_json,created_at) VALUES (%s,%s,%s,%s,NULL,'TASK_CREATED',%s,%s)", SQLLiteral(rid), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(reason), SQLLiteral(tid), SQLLiteral(now), SQLLiteral(tid), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(acceptanceRevisionTitle), SQLLiteral(obj), SQLLiteral(reason), SQLLiteral(key), SQLLiteral(now), SQLLiteral(now), SQLLiteral(now), SQLLiteral(cid), SQLLiteral(revEvt), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(tid), SQLLiteral(rp), SQLLiteral(now), SQLLiteral(taskEvt), SQLLiteral(S(c, "project_id")), SQLLiteral(cid), SQLLiteral(tid), SQLLiteral(tp), SQLLiteral(now))
 		if e := s.mutateLocked(q); e != nil {
 			return e
 		}
@@ -1658,6 +1672,8 @@ func (s *Store) materialPlanFingerprintLocked(cid, obj string, legacy bool) (str
 	return MaterialPlanFingerprint(obj, t, e, legacy), nil
 }
 
+const acceptanceRevisionTitle = "Acceptance revision"
+
 // generationCoordinatorTitles is the SINGLE named source of truth for the
 // coordinator titles that create a Collection generation. The store claim-time
 // preflight floor (preflightFloorAllowsClaimLocked) and the scheduler gate-free
@@ -1669,7 +1685,7 @@ func (s *Store) materialPlanFingerprintLocked(cid, obj string, legacy bool) (str
 // keeps its own status conditions, and selectGenerationCoordinator (scheduler.go)
 // is a deliberately stricter variant (it also requires a stable generation state)
 // and must never be merged with this predicate.
-var generationCoordinatorTitles = []string{"Initial coordination", "Acceptance revision"}
+var generationCoordinatorTitles = []string{"Initial coordination", acceptanceRevisionTitle}
 
 // coordinatorAttentionTitle is the SINGLE named source of truth for the title of the
 // non-blocking Coordinator attention task that every liveness/escalation seam spawns

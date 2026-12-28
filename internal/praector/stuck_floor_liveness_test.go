@@ -264,7 +264,7 @@ func TestGenerationIdentitySingleNamedHelper(t *testing.T) {
 	if !strings.Contains(ss, "func generationCoordinatorTitlePredicate()") || !strings.Contains(ss, "AND \" + generationCoordinatorTitlePredicate() + \"") {
 		t.Fatal("the store claim-floor clause must consume the single named generationCoordinatorTitlePredicate helper")
 	}
-	if !strings.Contains(ss, "generationCoordinatorTitles = []string{\"Initial coordination\", \"Acceptance revision\"}") {
+	if acceptanceRevisionTitle != "Acceptance revision" || !strings.Contains(ss, "generationCoordinatorTitles = []string{\"Initial coordination\", acceptanceRevisionTitle}") {
 		t.Fatal("the generation-title list must live in exactly one named source (generationCoordinatorTitles)")
 	}
 	// Both scheduler identity sites (staging floor + stricter variant) route through the

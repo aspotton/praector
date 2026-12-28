@@ -6,6 +6,28 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Recognize SQL writes in added production statements and string literals even when no database is named in the objective. Preserve the separate numeric limit checks and avoid duplicating transaction coverage.
+
+- Required a named failure before a test run can trigger repair. Missing selections, skips, setup errors and package failures now block verification for retry without pinning an unrelated test. Project adapters can report a confirmed failure with `FAIL <identifier>` and exit 1.
+
+- Removed duplicate plan, probe and hypothesis text from verification prompts. Stored contracts and execution logs remain complete.
+
+- Allowed a verifier to acknowledge eligible evidence from the matching challenge and run additional checks selectively. Pinned the source attempt and receipt digest through acceptance and PR delivery. Added fresh and reviewed counts to verification summaries.
+
+- Batched compatible Go and pytest selectors with per-case pass signals and a shared log. Kept clean checkouts for sensitive probes, prior failures, project adapters and explicit isolation requests.
+
+- Matched revision cases to individual findings. Regressions remain required. Variations, controls and alternate callers now depend on the reported risk.
+
+- Made verification proportional to the affected behavior. Narrow copy edits can avoid incidental API escalation. New options and database writes get targeted checks. Preserved mandatory QA and frozen plans.
+
+- Stream large SQL writes to Dolt through standard input so multi-finding verification results survive command-line size limits. Added a large evidence round-trip test.
+
+- Refined risk classification with source locations, inferred units and bounded integer arithmetic. Excluded fixture limits and added explicit checks for overlap, rollback, deduplication, cache freshness, recovery, provenance, mode isolation and shutdown.
+
+- Carried operator findings and failed integrated checks into revision plans. The original four-case rule is retained for frozen contract 2 plans. The verifier reruns the challenge variation and previously failing selectors. Added same-commit revision and replay tests.
+
+- Bound each challenge hypothesis to a distinct executed check and its scheduler receipt. Added exact Go subtest and pytest parameter selectors, with coverage and tampering tests. Previously frozen plans keep their original contract.
+
 - Added risk-based verification for new implementation Collections. Independent challenge and final verification use the integration commit, named Go, pytest or project tests, scheduler-recorded results and up to two automatic repair cycles. Existing Collections keep their previous rules.
 - Added numeric boundary and downstream parameter checks, paired corruption and equivalence controls, mandatory QA coverage, explicit external oracle identity and reusable project guidance from failures.
 - Added a verification summary to Collection inspection and PR plans. PR delivery and direct acceptance check the verified commit. Updated role contracts, operating instructions, diagrams and regression coverage.

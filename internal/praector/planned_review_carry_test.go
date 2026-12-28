@@ -3,6 +3,7 @@ package praector
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -407,7 +408,7 @@ func TestCoordinatorAttentionTitleSingleNamedHelper(t *testing.T) {
 		t.Fatal("scheduler.go must not retain an inline Coordinator attention title equality")
 	}
 	// generation identity stays a distinct, untouched list (a Coordinator attention is not a generation).
-	if !strings.Contains(ss, `generationCoordinatorTitles = []string{"Initial coordination", "Acceptance revision"}`) {
+	if !slices.Equal(generationCoordinatorTitles, []string{"Initial coordination", "Acceptance revision"}) || isGenerationCoordinatorTitle(coordinatorAttentionTitle) {
 		t.Fatal("generationCoordinatorTitles must remain unchanged and distinct from the attention title")
 	}
 }

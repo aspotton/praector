@@ -65,7 +65,13 @@ Read-only strategic technical advisor. It reasons through difficult tradeoffs an
 
 ### `challenge` and `verify`
 
-These read-only roles belong to the scheduler. Do not delegate them with `task request`. The Envelope includes `verification_level` for new Collections and a frozen `verification_plan` for those two roles. The challenger receives no completed dependency summaries. Both require structured verdicts. A free-text exit cannot pass.
+These read-only roles belong to the scheduler. Do not delegate them with `task request`. The Envelope includes `verification_level` for new Collections and a frozen `verification_plan` for those two roles. The challenger receives no completed dependency summaries. Both require structured verdicts. In [contracts 2 and 3](VERIFICATION.md#worker-result-and-runners), each check needs a distinct selector and each challenge claim must identify its check, invariant, trigger, path and observable. A free-text exit cannot pass.
+
+For [revision groups](VERIFICATION.md#revision-findings), include `before` in each challenge regression hypothesis. The verifier submits each pinned variation verbatim. Each role reruns any previously failed selector.
+
+For contract 3, use `isolate` with an array of selected check IDs when cases need independent process or filesystem state. Compatible Go and pytest cases can share a process. Each still needs a passing result.
+
+In contract 3, the envelope presents the plan once as `verification_plan`. Challenge receipts contain the original probes and hypotheses. The verifier sees eligible check IDs in `reuse.eligible`. Only the verifier may acknowledge `verification_plan.reuse.task` using `reviewed_challenge`. Omit only eligible keys after reviewing the source receipts. See [selective verification](VERIFICATION.md#selective-verification).
 
 ## Built-in profile prompts
 
@@ -366,7 +372,7 @@ The planning stages (critic, plan review, advise) emit directives — planner di
 
 ### Integrated result
 
-Follow the [worker proposal and receipt protocol](VERIFICATION.md#worker-result-and-runners). A pass proposes exactly one named test per check. A fail supplies concrete findings. Only the scheduler may attach receipts after execution. For new external-conformance reviews, an exercised authoritative oracle must identify its `name`, `kind` and boolean `used` set to true. The documented durable exception path remains available.
+Follow the [worker proposal and receipt protocol](VERIFICATION.md#worker-result-and-runners). A pass proposes exactly one named test per check. A fail supplies concrete findings. Check missing coverage in the candidate before reporting it. A missing selector, skip or setup error needs a corrected proposal or runner on retry. A `persistence` proposal must exercise a fresh database read and a rejected write. An `atomicity` check covers the rollback and retry path instead. Only the scheduler may attach receipts after execution. For new external-conformance reviews, an exercised authoritative oracle must identify its `name`, `kind` and boolean `used` set to true. The documented durable exception path remains available.
 
 ### Plan-review result
 

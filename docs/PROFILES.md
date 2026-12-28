@@ -163,7 +163,7 @@ The implementation reviewer re-reads the integrated candidate rather than trusti
 
 ## Challenge and verify
 
-The challenger starts without completed dependency summaries. It must give concrete hypotheses before proposing tests. The verifier reconciles prior findings with the integrated result. Both inspect assertions, branch reachability and controls, then propose exact selectors. Praector alone records execution evidence. A basic verify Task runs without OpenCode. See [integrated verification](VERIFICATION.md) for the policy matrix and JSON contract.
+The challenger starts without completed dependency summaries. It must link each concrete hypothesis to its own executable probe through the check ID. The verifier reconciles prior findings with the integrated result and reruns the challenger’s pinned variation where the finding requires one. The verifier may acknowledge eligible challenger evidence after reviewing the assertions. Both roles must inspect risk-specific fixtures such as forced overlap or a warmed cache. For persistence, read the result from a new connection and check the effects of a rejected write. Both inspect assertions, branch reachability and controls, then propose exact selectors. Praector alone records execution evidence. Report a missing regression with concrete findings. An invalid selector or a runner error leaves the verification Task available for retry. A basic verify Task runs without OpenCode. See [integrated verification](VERIFICATION.md) for the policy matrix and JSON contract.
 
 ## Prompt composition
 

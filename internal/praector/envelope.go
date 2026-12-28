@@ -3,6 +3,8 @@ package praector
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/datascape/praector/internal/assets"
@@ -33,7 +35,7 @@ var availableProfiles = map[string]string{
 	"advise":      "Use for difficult conceptual/architectural judgment and a concrete recommendation.",
 }
 
-var resultKeys = []string{"receipts", "hypotheses", "verdict", "recommendation", "confidence", "intent_classification", "planner_directives", "qa_directives", "assumptions", "findings", "evidence", "artifacts", "risks", "unresolved", "as_of", "sources", "claims", "verification_oracles", "research_consistency", "authoritative_oracle_unavailable_reason", "oracle_exception_decision_id", "research_required", "explore_required", "directive_dispositions", "additions", "impact_enumeration", "probes"}
+var resultKeys = []string{"reviewed_challenge", "isolate", "receipts", "hypotheses", "verdict", "recommendation", "confidence", "intent_classification", "planner_directives", "qa_directives", "assumptions", "findings", "evidence", "artifacts", "risks", "unresolved", "as_of", "sources", "claims", "verification_oracles", "research_consistency", "authoritative_oracle_unavailable_reason", "oracle_exception_decision_id", "research_required", "explore_required", "directive_dispositions", "additions", "impact_enumeration", "probes"}
 
 const readOnlyCapabilityPrompt = "This task is read-only. Editor permissions are denied, but shell commands, tests, imports, build tools, and smoke checks can still create or modify repository files. Treat **no net workspace mutation** as part of the task's completion contract.\n\n" +
 	"- At the start of the attempt, capture the worktree state (normally `git status --porcelain=v1 --untracked-files=all`) so you know the baseline.\n" +
@@ -152,6 +154,37 @@ func graphSnapshot(store *Store, collectionID string) (Row, error) {
 	return Row{"tasks": ts, "edges": es}, nil
 }
 
+// The reason is already presented as verification_plan. Completed challenge
+// receipts embed both the exact probe and its hypothesis, so the verifier
+// only needs the eligible IDs alongside that single source of evidence.
+// Change the prompt projection only. Retain the full durable contract.
+func projectVerification(ctx Row, plan VerificationPlan, role string, completed []any) {
+	ctx["verification_plan"] = plan
+	if role == "challenge" {
+		ctx["completed_dependencies"] = []any{}
+	}
+	if plan.Contract != verificationContract {
+		return
+	}
+	delete(M(ctx, "task"), "reason")
+	if role != "verify" {
+		return
+	}
+	if plan.Reuse != nil {
+		view := JSONMap(JSONDumps(plan))
+		M(view, "reuse")["eligible"] = slices.Sorted(maps.Keys(plan.Reuse.Eligible))
+		ctx["verification_plan"] = view
+	}
+	for _, dep := range completed {
+		summary, ok := dep.(Row)
+		if !ok || S(summary, "profile") != "challenge" || len(Slice(summary, "receipts")) != len(plan.Checks) {
+			continue
+		}
+		delete(summary, "probes")
+		delete(summary, "hypotheses")
+	}
+}
+
 func BuildTaskEnvelope(store *Store, project, collection, task, attempt Row) (string, error) {
 	deps, err := store.Dependencies(S(task, "id"))
 	if err != nil {
@@ -228,10 +261,7 @@ func BuildTaskEnvelope(store *Store, project, collection, task, attempt Row) (st
 		if e != nil {
 			return "", e
 		}
-		ctx["verification_plan"] = plan
-		if S(task, "profile") == "challenge" {
-			ctx["completed_dependencies"] = []any{}
-		}
+		projectVerification(ctx, plan, S(task, "profile"), completed)
 	}
 	if level := S(collection, "verification_level"); level != "" {
 		ctx["verification_level"] = level

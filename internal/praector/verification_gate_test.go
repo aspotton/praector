@@ -82,14 +82,30 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		if plan.Head != head || plan.Level != "strict" || plan.Checks["boundary:50000"] == "" || plan.Checks["reject_change"] == "" {
 			t.Fatal(plan)
 		}
+		if plan.Reuse != nil {
+			envelope, e := BuildTaskEnvelope(store, p, c, task, a)
+			check(e)
+			if !strings.Contains(envelope, `"eligible": [`) || !strings.Contains(envelope, `"hypothesis": {`) || strings.Contains(envelope, `"hypotheses": [`) || strings.Contains(envelope, `"probes": [`) || strings.Contains(envelope, `\"generation\"`) {
+				t.Fatal("expected the plan and source claims once in the verifier envelope")
+			}
+		}
 		if _, e = store.SubmitResult(tid, Row{"status": "complete", "verdict": "pass", "receipts": []any{}}); e == nil {
 			t.Fatal("injected receipts accepted")
 		}
 		var probes []Probe
 		for k, v := range plan.Checks {
+			if plan.Reuse != nil && plan.Reuse.Eligible[k].Check != "" {
+				continue
+			}
 			probes = append(probes, Probe{k, "project", k, v, "matches the independent oracle"})
 		}
-		proposal := Row{"status": "complete", "verdict": "pass", "hypotheses": []string{"context exceeds parameter budget"}, "probes": probes}
+		proposal := Row{"status": "complete", "verdict": "pass", "probes": probes}
+		if S(task, "profile") == "challenge" {
+			proposal["hypotheses"] = fixtureHypotheses(probes)
+		}
+		if plan.Reuse != nil {
+			proposal["reviewed_challenge"] = plan.Reuse.Task
+		}
 		if fail {
 			proposal = Row{"status": "complete", "verdict": "fail", "summary": "optional context omitted", "findings": []string{"fixture exceeded parameter budget"}}
 		}
@@ -115,6 +131,35 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		t.Fatalf("got %s: %+v", state, decideVerification(c, tasks))
 	}
 	check(requireVerifiedHead(c, tasks, head))
+	summary := verificationSummary(c, tasks)
+	if I(summary, "verifier_executions") != 1 || I(summary, "reviewed_from_challenge") != 3 {
+		t.Fatal(summary)
+	}
+	for _, field := range []string{"reviewed_challenge", "sha256"} {
+		changed := list()
+		for _, row := range changed {
+			r := M(row, "result")
+			if field == "reviewed_challenge" && S(row, "id") == S(verify, "id") {
+				delete(r, field)
+			}
+			if field == "sha256" && S(row, "id") == S(challenge, "id") {
+				r["receipts"].([]any)[0].(map[string]any)[field] = strings.Repeat("a", 64)
+			}
+		}
+		if requireVerifiedHead(c, changed, head) == nil {
+			t.Fatal("accepted substituted challenge evidence", field)
+		}
+	}
+	tampered := list()
+	for _, row := range tampered {
+		if S(row, "id") == S(challenge, "id") {
+			r := M(row, "result")
+			r["hypotheses"].([]any)[0].(map[string]any)["trigger"] = "changed after execution"
+		}
+	}
+	if requireVerifiedHead(c, tampered, head) == nil {
+		t.Fatal("changed challenge accepted")
+	}
 	if requireVerifiedHead(c, tasks, "other") == nil {
 		t.Fatal("reused evidence on another commit")
 	}
@@ -142,6 +187,42 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 	if requireVerifiedHead(c, tasks, head) == nil {
 		t.Fatal("missing receipts allowed")
 	}
+	// A real operator revision survives the OPEN -> SATISFIED transition.
+	// Keep the same Git head to isolate generation and evidence invalidation.
+	_, rc, e := store.RequestCollectionRevision(cid, "Finding: Duplicate records from competing writers")
+	check(e)
+	fix, _, e := store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: "implement", Title: "Correct duplicate writes", Objective: "Apply revision"})
+	check(e)
+	_, _, e = store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: "review", Title: "Review duplicate fix", Objective: "Check revision", DependsOn: []string{S(fix, "id")}, AttachReviewVerifies: true})
+	check(e)
+	check(store.Mutate("UPDATE tasks SET status='COMPLETE', result_json='{\"verdict\":\"pass\"}' WHERE status!='COMPLETE' AND collection_id="+SQLLiteral(cid), "revision fixture"))
+	if requireVerifiedHead(c, list(), head) == nil {
+		t.Fatal("reused pre-revision proof")
+	}
+	challenge = stage("challenge")
+	revised, e := taskVerificationPlan(challenge)
+	check(e)
+	group := "revision:" + S(rc, "id") + ":1"
+	if len(revised.Revisions) != 1 || revised.Revisions[group].Source != S(rc, "id") || len(revised.Variations) != 0 {
+		t.Fatal(revised)
+	}
+	complete(challenge, false)
+	verify = stage("verify")
+	replay, e := taskVerificationPlan(verify)
+	check(e)
+	if replay.Variations[group+":variation"].Target == "" {
+		t.Fatal("missing pinned variation", replay)
+	}
+	complete(verify, false)
+	if got := verificationSummary(c, list()); I(got, "verifier_executions") != 2 || I(got, "reviewed_from_challenge") < 1 {
+		t.Fatal(got)
+	}
+	check(requireVerifiedHead(c, list(), head))
+	state, e = store.reconcileCollectionBatched(cid, s.stageVerification)
+	check(e)
+	if state != "COMPLETE" {
+		t.Fatal(state)
+	}
 	// Different review result, same commit. Never reuse evidence after a revision.
 	check(store.Mutate("UPDATE tasks SET result_json='{\"verdict\":\"pass\",\"summary\":\"revised\"}' WHERE id="+SQLLiteral(S(review, "id")), "revision"))
 	challenge = stage("challenge")
@@ -162,7 +243,16 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 	}
 	memories, e := store.ListMemories(pid, "", "")
 	check(e)
-	if len(memories) != 1 || S(memories[0], "kind") != "verification_pattern" {
+	// The operator's duplicate report and the later failed boundary probe
+	// teach distinct patterns. Neither should copy the raw report.
+	sources := map[string]bool{}
+	for _, memory := range memories {
+		if S(memory, "kind") != "verification_pattern" || strings.Contains(S(memory, "text"), "Duplicate records from competing writers") {
+			t.Fatal(memory)
+		}
+		sources[S(memory, "task_id")] = true
+	}
+	if len(memories) != 2 || !sources[S(rc, "id")] || !sources[S(challenge, "id")] {
 		t.Fatal(memories)
 	}
 }

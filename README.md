@@ -42,7 +42,7 @@ Praector currently provides:
 - orchestration state/history in **Dolt**, with `depends_on` maintained as an acyclic DAG;
 - isolated Git branches/worktrees, with human-readable Praector-generated commit subjects and durable provenance trailers;
 - independent implementation review, semantic repair, and fresh post-repair review lineage;
-- [integrated verification](docs/VERIFICATION.md) with risk-based challenge, exact test execution and commit-bound evidence;
+- [integrated verification](docs/VERIFICATION.md) with risk-based challenge, distinct named tests for each check and commit-bound evidence;
 - first-class GitHub pull-request publication of reviewed Collection integration branches through `gh`;
 - explicit human/policy acceptance into the base branch;
 - durable revisions when acceptance finds a defect before merge.
@@ -130,21 +130,23 @@ flowchart TD
     E --> F["Implement and integrate"]
     F --> G["Independent review"]
     G -->|Repair| F
-    G -->|All work reviewed| H["Apply verification policy"]
+    G -->|All work reviewed| H["Derive risk and revision checks"]
     H -->|Strict or critical| I["Independent challenge"]
     H -->|Standard| J["Verify integrated commit"]
-    I -->|Pass| J
+    I -->|Review evidence and rerun required checks| J
     H -->|Basic| K["Collection complete"]
     J -->|Pass| K
-    I -->|Fail| L["Repair or block at limit"]
-    J -->|Fail| L
+    I -->|Selection or runner error| M["Correct and retry the failed task"]
+    J -->|Selection or runner error| M
+    I -->|Confirmed failure| L["Repair or block at limit"]
+    J -->|Confirmed failure| L
     L -->|Repair| F
 ```
 
 Every implementation Collection receives deterministic read-only repository exploration before coordinator planning. Purely local work follows `explore -> critic`; when correctness depends on a current protocol/standard/provider/regulatory/dependency contract or explicit freshness, Praector also injects fresh external `research` in parallel with exploration and makes the critic consume both. Structured research provenance and result digests become durable planning evidence, and materially refreshed evidence can stale prior planning. Specialists that discover a decisive external uncertainty may return `RESEARCH_REQUIRED` and resume after bounded fresh research instead of guessing. Clearly trivial documentation-only implementation may still skip final `plan_review`; all implementation remains subject to independent post-write review.
 For non-implementation objectives whose answer itself depends on changing reality—such as current news, events, pricing, availability, or support status—the same freshness policy can inject research without adding implementation-only ceremony.
 
-New implementation Collections default to `[verification] level = "auto"` in project configuration. Praector runs named Go, pytest or operator-defined project tests from the integration commit. Documentation-only changes usually retain review alone. Use `praector collection show COL-ID` to see required checks, the commit and the latest gate. [Runner setup and policy](docs/VERIFICATION.md) explain what executes on the daemon host and how to diagnose failures.
+New implementation Collections default to `[verification] level = "auto"` in project configuration. Praector runs named Go, pytest or operator-defined project tests from the integration commit. New gates require a distinct test or named case per check. Every revision finding gets a regression check. Higher-risk findings add variations, controls or alternate paths. Compatible Go and pytest cases can run together. The verifier can acknowledge eligible challenger evidence while running mandatory checks independently. Documentation-only changes usually retain review alone. Use `praector collection show COL-ID` to see required checks, the commit and the latest gate. [Runner setup and policy](docs/VERIFICATION.md) explain what executes on the daemon host and how to diagnose failures.
 
 ## Completed work is not automatically merged
 
