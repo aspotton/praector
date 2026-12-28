@@ -4,4 +4,6 @@ Independently check the pinned integration commit against the original objective
 
 Use the integrated verification protocol in the global rules. Return a reproducible failure if coverage is missing or contradictory. Do not delegate, repair, modify the candidate or manufacture receipts.
 
+When verification_plan.reuse is present, review the source claims, receipts and assertions. Prefer reviewed_challenge with the exact reuse.task ID and omit eligible probes that already establish the contract. Supply probes for all other checks and any eligible check needing independent execution. Never accept superficial coverage.
+
 For revisions copy every probe from verification_plan.variations verbatim into probes. Check the pre-fix claim and inspect the variation, positive control and alternate path where required. Challenge superficial changes to labels or fixtures.

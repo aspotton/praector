@@ -18,7 +18,7 @@ level = "auto"
 | `auto` | Basic for documentation-only changes without mandatory QA or revision findings. Otherwise start at standard and raise the level for detected risks. |
 | `basic` | Explicit override for any change. The scheduler records the reviewed commit in a verify Task without invoking a model or extra tests. |
 | `standard` | At least one read-only verify Task proposing an executable behavior test and any required QA checks. Risk cues can raise the level. |
-| `strict` | At least one independent challenge followed by verify. Both must cover every required check. |
+| `strict` | At least one independent challenge followed by verify. The challenger executes every check. The verifier independently reviews the evidence and reruns required or uncertain cases. |
 | `critical` | Strict plus a test of a protected invariant, such as denial, recovery after interruption, or unchanged protected state. |
 
 The two model settings `challenge` and `verify` are optional entries under `[models]`. A different model can provide another perspective. Both profiles are scheduler-owned, read-only and have no browser grant. The challenger receives the original objective and checks without completed dependency summaries. The verifier receives the earlier results as well.
@@ -30,7 +30,8 @@ flowchart TD
     C -->|Basic| D["Record review-only decision"]
     C -->|Standard| E["Verify integrated behavior"]
     C -->|Strict or critical| F["Bind hypotheses to distinct probes"]
-    F -->|Pass| E
+    F -->|Pass| L["Review pinned evidence and select reruns"]
+    L --> E
     F -->|Fail| G{"Repair budget left?"}
     E -->|Fail| G
     G -->|Yes| H["Repair and independently review"]
@@ -90,6 +91,14 @@ Each group, such as `revision:T-abc:1`, has a source Task and the reported issue
 For example, if competing jobs produced duplicates observable by another caller, force an actual overlap with a barrier. Vary the source by placing two duplicates in a single response. Keep distinct records as a positive control, then check what an independent reader observes. Use four separately selectable cases with different scenarios.
 
 When a scheduler receipt recorded a failed selector, both roles must rerun that selector somewhere in the new plan. Cite the recorded `failed_commit` in `before`. A prior nonzero exit can include a build failure. Check why it failed. Where no failed receipt exists, `before` is reviewer evidence, never a machine-confirmed historical run. The scheduler runs only the candidate. Missing tests must go through the ordinary bounded repair and review loop.
+
+## Selective verification
+
+The scheduler freezes `verification_plan.reuse` only when the independent challenger supplied matching evidence. The verifier can inspect each named assertion and receipt in completed dependencies, set `"reviewed_challenge":"T-..."` to `reuse.task` and omit tests listed under `reuse.eligible`. The verifier can still resubmit any eligible case, or run every check without an acknowledgment. Missing or inadequate coverage requires a failure verdict.
+
+Behavior, protected invariants, mandatory QA, recorded failures, pinned revision variations and sensitive timing or state checks (overlap, shutdown, cache freshness, atomicity, recovery and mode isolation) require fresh verifier execution. New probes and reviewed evidence together must pass the same distinct-selector and revision rules. Standard verification without a challenge always runs its own tests.
+
+The summary shows `verifier_executions` and `reviewed_from_challenge` in passing plans. These count checks, not processes. Receipts belong only to the Task that ran the tests. Acknowledgment never creates a second receipt. The scheduler revalidates the original Task, attempt, receipt digest, check map, generation and commit at completion and delivery. Evidence from another candidate cannot be reused.
 
 ## Worker result and runners
 

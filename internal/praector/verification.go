@@ -26,6 +26,7 @@ type VerificationPlan struct {
 	Checks     map[string]string          `json:"checks"`
 	Revisions  map[string]RevisionFinding `json:"revisions,omitempty"`
 	Variations map[string]Probe           `json:"variations,omitempty"`
+	Reuse      *ChallengeProof            `json:"reuse,omitempty"`
 }
 
 func verificationRole(p string) bool { return p == "challenge" || p == "verify" }

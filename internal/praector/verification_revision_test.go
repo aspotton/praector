@@ -86,12 +86,17 @@ func TestVerificationRevisionVariation(t *testing.T) {
 		}
 	}
 	r["hypotheses"] = claims
-	pinned, err := challengeVariations(task, p)
+	task["id"] = "T-source"
+	r["attempt_id"] = "A"
+	var rs []Receipt
+	for i, probe := range probes {
+		rs = append(rs, Receipt{Probe: probe, Hypothesis: &claims[i], Commit: p.Head, Attempt: "A"})
+	}
+	r["receipts"] = rs
+	v, err := verifierPlan(task)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := p
-	v.Variations = pinned
 	verify := Row{"profile": "verify", "base_commit": p.Head, "reason": JSONDumps(v)}
 	other := append([]Probe(nil), probes...)
 	proposal := Row{"verdict": "pass", "probes": other}

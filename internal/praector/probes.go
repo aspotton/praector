@@ -109,13 +109,21 @@ func passingProposal(t Row, plan VerificationPlan, r Row) (*proposal, error) {
 	if err := d.Decode(&probes); err != nil {
 		return nil, fmt.Errorf("verification probes: %w", err)
 	}
-	if err := validateChecks(plan, probes); err != nil {
+	all, err := reviewedCoverage(plan, S(t, "profile"), r, probes)
+	if err != nil {
 		return nil, err
 	}
-	q := &proposal{probes: probes, hypotheses: hypotheses}
+	if len(probes) == 0 {
+		return nil, errors.New("verification requires a fresh execution")
+	}
+	if err := validateChecks(plan, all); err != nil {
+		return nil, err
+	}
+	q := &proposal{probes: all, hypotheses: hypotheses}
 	if err := q.validateRevisions(S(t, "profile"), plan); err != nil {
 		return nil, err
 	}
+	q.probes = probes
 	if _, err := probeBatches(plan, r, probes); err != nil {
 		return nil, err
 	}

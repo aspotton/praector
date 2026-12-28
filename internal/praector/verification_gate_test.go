@@ -87,11 +87,17 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		}
 		var probes []Probe
 		for k, v := range plan.Checks {
+			if plan.Reuse != nil && plan.Reuse.Eligible[k].Check != "" {
+				continue
+			}
 			probes = append(probes, Probe{k, "project", k, v, "matches the independent oracle"})
 		}
 		proposal := Row{"status": "complete", "verdict": "pass", "probes": probes}
 		if S(task, "profile") == "challenge" {
 			proposal["hypotheses"] = fixtureHypotheses(probes)
+		}
+		if plan.Reuse != nil {
+			proposal["reviewed_challenge"] = plan.Reuse.Task
 		}
 		if fail {
 			proposal = Row{"status": "complete", "verdict": "fail", "summary": "optional context omitted", "findings": []string{"fixture exceeded parameter budget"}}
@@ -118,6 +124,25 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		t.Fatalf("got %s: %+v", state, decideVerification(c, tasks))
 	}
 	check(requireVerifiedHead(c, tasks, head))
+	summary := verificationSummary(c, tasks)
+	if I(summary, "verifier_executions") != 1 || I(summary, "reviewed_from_challenge") != 3 {
+		t.Fatal(summary)
+	}
+	for _, field := range []string{"reviewed_challenge", "sha256"} {
+		changed := list()
+		for _, row := range changed {
+			r := M(row, "result")
+			if field == "reviewed_challenge" && S(row, "id") == S(verify, "id") {
+				delete(r, field)
+			}
+			if field == "sha256" && S(row, "id") == S(challenge, "id") {
+				r["receipts"].([]any)[0].(map[string]any)[field] = strings.Repeat("a", 64)
+			}
+		}
+		if requireVerifiedHead(c, changed, head) == nil {
+			t.Fatal("accepted substituted challenge evidence", field)
+		}
+	}
 	tampered := list()
 	for _, row := range tampered {
 		if S(row, "id") == S(challenge, "id") {
@@ -182,6 +207,9 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		t.Fatal("missing pinned variation", replay)
 	}
 	complete(verify, false)
+	if got := verificationSummary(c, list()); I(got, "verifier_executions") != 2 || I(got, "reviewed_from_challenge") < 1 {
+		t.Fatal(got)
+	}
 	check(requireVerifiedHead(c, list(), head))
 	state, e = store.reconcileCollectionBatched(cid, s.stageVerification)
 	check(e)

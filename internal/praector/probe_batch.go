@@ -49,13 +49,7 @@ func probeBatches(plan VerificationPlan, r Row, probes []Probe) ([]probeBatch, e
 	for _, k := range separate {
 		isolated[k] = true
 	}
-	failed := map[string]bool{}
-	for _, f := range plan.Revisions {
-		if f.FailedProbe != nil {
-			k, _ := f.FailedProbe.selection()
-			failed[k] = true
-		}
-	}
+	failed := failedSelections(plan)
 	var batches []probeBatch
 	open := map[string]int{}
 	sizes := map[string]int{}

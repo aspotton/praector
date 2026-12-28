@@ -35,7 +35,7 @@ func verifiedResult(t Row, p VerificationPlan) bool {
 		return false
 	}
 	var receipts []Receipt
-	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(p.Checks) {
+	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(proposal.probes) {
 		return false
 	}
 	batches, err := probeBatches(p, r, proposal.probes)
@@ -118,11 +118,7 @@ func decideVerification(c Row, tasks Rows) (d verificationDecision) {
 	return
 }
 func matchingChallenge(challenge Row, verify VerificationPlan) bool {
-	plan, err := taskVerificationPlan(challenge)
-	if err != nil || len(plan.Variations) != 0 {
-		return false
-	}
-	plan.Variations, err = challengeVariations(challenge, plan)
+	plan, err := verifierPlan(challenge)
 	return err == nil && reflect.DeepEqual(plan, verify)
 }
 
@@ -168,16 +164,12 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 	role := "verify"
 	var plan VerificationPlan
 	if d.challenge != nil {
-		plan, err = taskVerificationPlan(d.challenge)
+		plan, err = verifierPlan(d.challenge)
 		if err != nil {
 			return err
 		}
 		if plan.Head != head {
 			return errors.New("integration head moved after challenge, request a collection revision")
-		}
-		plan.Variations, err = challengeVariations(d.challenge, plan)
-		if err != nil {
-			return err
 		}
 		deps = append(deps, S(d.challenge, "id"))
 	} else {
@@ -198,7 +190,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 			role = "challenge"
 		}
 	}
-	_, _, err = s.Store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: role, Title: ProfileTitles[role] + " (" + plan.Level + ")", Objective: fmt.Sprintf("%s for the original collection objective. Exercise every verification_plan check on %s (generation %s).", ProfileTitles[role], head, d.generation), Reason: JSONDumps(plan), WorkspaceMode: "collection", BaseCommit: head, DependsOn: deps, AllowDedupe: true})
+	_, _, err = s.Store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: role, Title: ProfileTitles[role] + " (" + plan.Level + ")", Objective: fmt.Sprintf("%s for the original collection objective. Account for every verification_plan check on %s (generation %s).", ProfileTitles[role], head, d.generation), Reason: JSONDumps(plan), WorkspaceMode: "collection", BaseCommit: head, DependsOn: deps, AllowDedupe: true})
 	return err
 }
 
@@ -312,6 +304,13 @@ func verificationSummary(c Row, tasks Rows) Row {
 	case d.verified != nil:
 		r["state"] = "passed"
 		gate = d.verified
+		verifiedPlan, _ := taskVerificationPlan(gate)
+		n := len(Slice(M(gate, "result"), "receipts"))
+		if rs, ok := M(gate, "result")["receipts"].([]Receipt); ok {
+			n = len(rs)
+		}
+		r["verifier_executions"] = n
+		r["reviewed_from_challenge"] = len(verifiedPlan.Checks) - n
 	case S(gate, "status") == TaskFailed:
 		r["state"] = "failed"
 	}

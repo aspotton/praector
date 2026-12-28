@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Allowed a verifier to acknowledge eligible evidence from the matching challenge and run additional checks selectively. Pinned the source attempt and receipt digest through acceptance and PR delivery. Added fresh and reviewed counts to verification summaries.
+
 - Batched compatible Go and pytest selectors with per-case pass signals and a shared log. Kept clean checkouts for sensitive probes, prior failures, project adapters and explicit isolation requests.
 
 - Matched revision cases to individual findings. Regressions remain required. Variations, controls and alternate callers now depend on the reported risk.

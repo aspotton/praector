@@ -297,7 +297,7 @@ All Tasks are in successful terminal states (`COMPLETE`, `CANCELLED`, `SUPERSEDE
 
 ### `RUNNING`
 
-Completed revision coordinator reasons remain verification inputs after reconciliation. A later reviewed repair retains the failed findings, and the next verifier replays the variation pinned by its challenger. A settled implementation graph awaiting its next verification or repair Task stays RUNNING. Only the scheduler stages that Task.
+Completed revision coordinator reasons remain verification inputs after reconciliation. A later reviewed repair retains the failed findings, and the next verifier replays any required variation. Eligible reviews are confined to the current generation and challenge attempt. A settled implementation graph awaiting its next verification or repair Task stays RUNNING. Only the scheduler stages that Task.
 
 At least one Task is executing/verifying, a Task is runnable, or a durable harness Session in the Collection is still `RUNNING`. Counting the Session matters during delegation handoff: a parent Task may already be `WAITING` while its OpenCode process is still finishing protocol work, and children are intentionally held until that parent Session exits.
 
