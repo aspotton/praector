@@ -6,13 +6,15 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Matched revision cases to individual findings. Regressions remain required. Variations, controls and alternate callers now depend on the reported risk.
+
 - Made verification proportional to the affected behavior. Narrow copy edits can avoid incidental API escalation. New options and database writes get targeted checks. Preserved mandatory QA and frozen plans.
 
 - Stream large SQL writes to Dolt through standard input so multi-finding verification results survive command-line size limits. Added a large evidence round-trip test.
 
 - Refined risk classification with source locations, inferred units and bounded integer arithmetic. Excluded fixture limits and added explicit checks for overlap, rollback, deduplication, cache freshness, recovery, provenance, mode isolation and shutdown.
 
-- Carried operator findings and failed integrated checks into revision plans. Each finding requires a reproducer, independent variation, positive control and alternate caller. The verifier reruns the challenge variation and previously failing selectors. Added same-commit revision and replay tests.
+- Carried operator findings and failed integrated checks into revision plans. The original four-case rule is retained for frozen contract 2 plans. The verifier reruns the challenge variation and previously failing selectors. Added same-commit revision and replay tests.
 
 - Bound each challenge hypothesis to a distinct executed check and its scheduler receipt. Added exact Go subtest and pytest parameter selectors, with coverage and tampering tests. Previously frozen plans keep their original contract.
 

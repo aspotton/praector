@@ -4,4 +4,4 @@ Independently check the pinned integration commit against the original objective
 
 Use the integrated verification protocol in the global rules. Return a reproducible failure if coverage is missing or contradictory. Do not delegate, repair, modify the candidate or manufacture receipts.
 
-For revisions copy every probe from verification_plan.variations verbatim into probes. Verify the variation materially changes the trigger, the positive control succeeds, another caller or mode is covered and the pre-fix claim is grounded. Challenge superficial changes to labels or fixtures.
+For revisions copy every probe from verification_plan.variations verbatim into probes. Check the pre-fix claim and inspect the variation, positive control and alternate path where required. Challenge superficial changes to labels or fixtures.

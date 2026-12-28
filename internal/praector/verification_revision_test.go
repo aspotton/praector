@@ -24,7 +24,7 @@ func TestVerificationRevisionInputs(t *testing.T) {
 		rc,
 	}
 	p := verificationPlan("Amend", "auto", []string{"README.md"}, "", tasks)
-	if len(p.Revisions) != 4 || len(p.Checks) != 17 || p.Level != "strict" {
+	if len(p.Revisions) != 4 || len(p.Checks) != 7 || p.Level != "strict" {
 		t.Fatal(p)
 	}
 	if b := verificationPlan("Amend", "basic", nil, "", tasks); len(b.Checks) != 0 || b.Level != "basic" {
@@ -41,7 +41,7 @@ func TestVerificationRevisionInputs(t *testing.T) {
 }
 
 func TestVerificationRevisionVariation(t *testing.T) {
-	fail := Row{"profile": "challenge", "status": TaskComplete, "id": "T-fail", "base_commit": "rejected", "result": Row{"verdict": "fail", "findings": []string{"a replay dropped an item"}, "receipts": []Receipt{{Status: "failed", Commit: "rejected", Probe: Probe{Runner: "go", Target: ".::TestReplay"}}}}}
+	fail := Row{"profile": "challenge", "status": TaskComplete, "id": "T-fail", "base_commit": "rejected", "result": Row{"verdict": "fail", "findings": []string{"a replay dropped an item in a downstream caller"}, "receipts": []Receipt{{Status: "failed", Commit: "rejected", Probe: Probe{Runner: "go", Target: ".::TestReplay"}}}}}
 	p := verificationPlan("Amend", "standard", nil, "", Rows{fail})
 	p.Generation, p.Head = "g", "fixed"
 	group := "revision:T-fail:1"
@@ -110,5 +110,35 @@ func TestVerificationRevisionVariation(t *testing.T) {
 	other[caller].Scenario = other[initial].Scenario
 	if _, err = proposedChecks(verify, proposal); err == nil {
 		t.Fatal("repeated scenario")
+	}
+}
+
+func TestVerificationAdaptiveFindings(t *testing.T) {
+	for _, tc := range []struct{ text, suffixes string }{
+		{"Fix label spelling", "regression"},
+		{"High: stale cache entry", "regression,variation"},
+		{"Malformed date rejected", "regression,control"},
+		{"Shared parser", "regression,caller"},
+		{"Authorization rejects shared clients", "regression,variation,control,caller"},
+	} {
+		f := RevisionFinding{Finding: tc.text}
+		if got := strings.Join(f.cases(), ","); got != tc.suffixes {
+			t.Errorf("%s: %s", tc.text, got)
+		}
+	}
+	p := VerificationPlan{Contract: 3, Level: "standard", Generation: "g", Head: "h", Checks: map[string]string{"behavior": "run"}}
+	p.addRevisions(map[string]RevisionFinding{"revision:T:1": {Source: "T", Finding: "Fix label spelling"}})
+	if len(p.Checks) != 2 || p.Level != "standard" {
+		t.Fatal(p)
+	}
+	r := Row{"verdict": "pass", "probes": []Probe{{"behavior", "go", ".::TestFeature", "normal", "ok"}, {"revision:T:1:regression", "go", ".::TestLabel", "typo", "correct"}}}
+	task := Row{"profile": "verify", "base_commit": "h", "reason": JSONDumps(p)}
+	if _, err := proposedChecks(task, r); err != nil {
+		t.Fatal(err)
+	}
+	p.Contract = 2
+	task["reason"] = JSONDumps(p)
+	if _, err := proposedChecks(task, r); err == nil {
+		t.Fatal("weakened frozen v2 revision")
 	}
 }

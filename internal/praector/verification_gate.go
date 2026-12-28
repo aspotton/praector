@@ -140,7 +140,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 	if d.failed != nil {
 		failed := S(d.failed, "id")
 		r := M(d.failed, "result")
-		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. Provide distinct named cases per finding for the reproducer, adjacent variations, a valid control and a different affected caller or mode. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
+		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. Provide a named regression per finding. Preserve failed selectors. Add independent variations, valid controls and alternate callers as the risk warrants. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
 		_, _, err = s.Store.RequestTask(failed, RequestTaskOptions{verificationRepair: true, Profile: "implement", Title: "Repair verification failure " + failed, Objective: obj, Reason: "Integrated candidate failed verification", DependsOn: []string{failed}, WorkspaceMode: "collection", Limits: s.limits(project)})
 		return err
 	}

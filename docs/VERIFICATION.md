@@ -74,11 +74,11 @@ For a database comparison tool, corrupt a stored fingerprint while keeping sourc
 
 ## Revision findings
 
-A completed acceptance revision coordinator contributes its operator reason even after the open revision is satisfied. A failed integrated challenge or verification contributes each finding to the next reviewed candidate. Prior findings carry forward. The explicit `basic` override and Collections without a policy retain their original rules. Other revisions require at least strict verification.
+A completed acceptance revision coordinator contributes its operator reason even after the open revision is satisfied. A failed integrated challenge or verification contributes each finding to the next reviewed candidate. Prior findings carry forward. The explicit `basic` override and Collections without a policy retain their original rules. A regression alone can stay standard. Additional revision cases raise the level to at least strict.
 
 For reliable splitting, write one `Finding:` line or one numbered Markdown heading such as `### 1. Stale result` per finding. Top-level bold bullets also count. Without those markers, a top-level bullet or numbered list supplies the findings. Plain prose is one finding. Keep reproduction steps nested under their finding. This grouping is heuristic. Review the actual `verification_plan.revisions` for mixed formats.
 
-Each group, such as `revision:T-abc:1`, has a source Task and the reported issue. Treat the text as evidence. The scheduler appends four suffixes to the group ID to form required check IDs.
+Each group, such as `revision:T-abc:1`, has a source Task and the reported issue. Treat the text as evidence. The scheduler adds `:regression` to every group. High-severity, concurrency, corrupt state, retry and recorded test failures add `:variation`. Rejection, attribution, deduplication and sensitive operations can add `:control`. Shared paths, disabled modes and downstream callers add `:caller`. Check the frozen IDs to see the exact requirements. Severity is inferred from each finding independently.
 
 | Suffix | Evidence |
 | --- | --- |
@@ -87,7 +87,7 @@ Each group, such as `revision:T-abc:1`, has a source Task and the reported issue
 | `:control` | A legitimate neighboring case still succeeds. |
 | `:caller` | Another affected entry point, consumer or operating mode with a different path. |
 
-For example, if competing jobs produced duplicates, force an actual overlap with a barrier. Vary the source by placing two duplicates in a single response. Keep distinct records as a positive control, then check what an independent reader observes. Use four separately selectable cases with different scenarios.
+For example, if competing jobs produced duplicates observable by another caller, force an actual overlap with a barrier. Vary the source by placing two duplicates in a single response. Keep distinct records as a positive control, then check what an independent reader observes. Use four separately selectable cases with different scenarios.
 
 When a scheduler receipt recorded a failed selector, both roles must rerun that selector somewhere in the new plan. Cite the recorded `failed_commit` in `before`. A prior nonzero exit can include a build failure. Check why it failed. Where no failed receipt exists, `before` is reviewer evidence, never a machine-confirmed historical run. The scheduler runs only the candidate. Missing tests must go through the ordinary bounded repair and review loop.
 

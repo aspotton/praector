@@ -1508,7 +1508,7 @@ func (s *Store) RequestCollectionRevision(cid, reason string) (Row, Row, error) 
 	now := UTCNow()
 	obj := fmt.Sprintf("Operator acceptance rejected completed collection %s. This is a mandatory revision, not a non-blocking suggestion. Operator reason: %s\n\nInspect the current integrated candidate and prior task/review results. Create the smallest bounded repair implementation work that directly resolves the operator reason, with executable regression coverage where practical. Do not merely document or downgrade the reported defect when it conflicts with the collection objective. Ensure repaired write work receives a fresh independent review. If the requested correction cannot be satisfied without changing the collection objective, submit a failed coordinator result explaining why.", cid, reason)
 	if level := S(c, "verification_level"); level != "" && level != "basic" {
-		obj += " Plan separate named cases per finding for the original reproducer, adjacent variations, a valid control and another affected caller or mode. Preserve concrete pre-fix evidence."
+		obj += " Plan a regression per finding. Add a neighboring case for high-impact failures, a positive control for rejection or deduplication, and a second caller for shared paths. Preserve concrete pre-fix evidence."
 	}
 	key := DedupeKey("coordinator", obj)
 	rp := JSONDumps(Row{"revision_id": rid, "reason": reason, "coordinator_task_id": tid})
