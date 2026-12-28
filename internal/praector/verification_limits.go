@@ -143,13 +143,8 @@ type limitCue struct {
 	name, source string
 }
 
-func productionCues(paths []string, diff string) (string, []limitCue) {
+func productionCues(diff string) (string, []limitCue) {
 	var risk strings.Builder
-	for _, p := range paths {
-		if productionPath(p) {
-			risk.WriteString(p + " ")
-		}
-	}
 	var limits []limitCue
 	file, block := "", ""
 	lineNo := 0

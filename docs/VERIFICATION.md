@@ -41,6 +41,10 @@ flowchart TD
     J --> K["Recheck commit at delivery or acceptance"]
 ```
 
+## Matching work to risk
+
+An ordinary fix starts with one behavior test. A new option or feature without more specific checks also tests existing callers (`compatibility`). A database write requires a fresh read and failed-write check (`persistence`) unless `atomicity` already covers it. Small cosmetic edits under an API path in auto mode can stay standard. Explicit levels, actual risk signals and mandatory QA still apply. The check count follows exposed behaviors. There is no numerical cutoff that can discard a required check.
+
 ## Deriving useful checks
 
 Praector examines the objective, changed paths and added production lines. This is a heuristic. It skips documentation, common test and fixture paths and the top-level `parity/*.py` harness for production cues. A test-only change still needs behavior coverage unless the policy is basic. For numeric cues, the objective can use prose such as "limit of 50000". Code additions must assign a named bound. An incidental SQL `LIMIT 1` or connection timeout does not establish a row capacity. The critic and plan reviewer must still trace material assumptions through callers, dependencies and fallback paths. Put a concrete acceptance requirement in a QA directive with a leading `MUST:` or `MUST NOT:` to require its own selector outside basic mode. Each check key appears in `verification_plan.checks`. A single parameterized test can cover several inputs. The required test must already be committed to the candidate.
@@ -89,7 +93,7 @@ When a scheduler receipt recorded a failed selector, both roles must rerun that 
 
 ## Worker result and runners
 
-A minimal standard verification proposal follows. Add one entry per additional required key. New plans carry `contract: 2`. Every check needs a distinct selector within each role. One test may cover multiple inputs for the same check. Use independently selectable named cases for different checks. Selecting the parent as well as one of its cases, or repeating a selector under another path spelling, fails validation. Previously frozen plans without a contract field retain their original string hypotheses and selector rules. Each scenario, expected value and hypothesis description is limited to 4,096 bytes.
+A minimal standard verification proposal follows. Add one entry per additional required key. New plans carry `contract: 3`. Frozen contract 2 plans retain the previous four revision cases and independent execution in both roles. Every check needs a distinct selector within each role. One test may cover multiple inputs for the same check. Use independently selectable named cases for different checks. Selecting the parent as well as one of its cases, or repeating a selector under another path spelling, fails validation. Previously frozen plans without a contract field retain their original string hypotheses and selector rules. Each scenario, expected value and hypothesis description is limited to 4,096 bytes.
 
 ```json
 {

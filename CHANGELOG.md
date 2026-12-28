@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Made verification proportional to the affected behavior. Narrow copy edits can avoid incidental API escalation. New options and database writes get targeted checks. Preserved mandatory QA and frozen plans.
+
 - Stream large SQL writes to Dolt through standard input so multi-finding verification results survive command-line size limits. Added a large evidence round-trip test.
 
 - Refined risk classification with source locations, inferred units and bounded integer arithmetic. Excluded fixture limits and added explicit checks for overlap, rollback, deduplication, cache freshness, recovery, provenance, mode isolation and shutdown.

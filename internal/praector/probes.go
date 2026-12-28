@@ -128,7 +128,7 @@ func validateChecks(plan VerificationPlan, probes []Probe) error {
 		if plan.Checks[p.Check] == "" || seen[p.Check] || !p.valid() {
 			return fmt.Errorf("unknown, duplicate or invalid verification probe %q", p.Check)
 		}
-		if plan.Contract == verificationContract {
+		if plan.Contract >= distinctContract {
 			key, ancestors := p.selection()
 			if prev := firstNonEmpty(claims[key], parents[key]); prev != "" {
 				return fmt.Errorf("overlapping selectors for %s and %s: choose distinct named cases", prev, p.Check)
