@@ -82,6 +82,13 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		if plan.Head != head || plan.Level != "strict" || plan.Checks["boundary:50000"] == "" || plan.Checks["reject_change"] == "" {
 			t.Fatal(plan)
 		}
+		if plan.Reuse != nil {
+			envelope, e := BuildTaskEnvelope(store, p, c, task, a)
+			check(e)
+			if !strings.Contains(envelope, `"eligible": [`) || !strings.Contains(envelope, `"hypothesis": {`) || strings.Contains(envelope, `"hypotheses": [`) || strings.Contains(envelope, `"probes": [`) || strings.Contains(envelope, `\"generation\"`) {
+				t.Fatal("expected the plan and source claims once in the verifier envelope")
+			}
+		}
 		if _, e = store.SubmitResult(tid, Row{"status": "complete", "verdict": "pass", "receipts": []any{}}); e == nil {
 			t.Fatal("injected receipts accepted")
 		}

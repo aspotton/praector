@@ -71,7 +71,7 @@ For [revision groups](VERIFICATION.md#revision-findings), include `before` in ea
 
 For contract 3, use `isolate` with an array of selected check IDs when cases need independent process or filesystem state. Compatible Go and pytest cases can share a process. Each still needs a passing result.
 
-Only the verifier may acknowledge `verification_plan.reuse.task` using `reviewed_challenge`. Omit only eligible keys after reviewing the source receipts. See [selective verification](VERIFICATION.md#selective-verification).
+In contract 3, the envelope presents the plan once as `verification_plan`. Challenge receipts contain the original probes and hypotheses. The verifier sees eligible check IDs in `reuse.eligible`. Only the verifier may acknowledge `verification_plan.reuse.task` using `reviewed_challenge`. Omit only eligible keys after reviewing the source receipts. See [selective verification](VERIFICATION.md#selective-verification).
 
 ## Built-in profile prompts
 

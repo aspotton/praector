@@ -94,7 +94,7 @@ When a scheduler receipt recorded a failed selector, both roles must rerun that 
 
 ## Selective verification
 
-The scheduler freezes `verification_plan.reuse` only when the independent challenger supplied matching evidence. The verifier can inspect each named assertion and receipt in completed dependencies, set `"reviewed_challenge":"T-..."` to `reuse.task` and omit tests listed under `reuse.eligible`. The verifier can still resubmit any eligible case, or run every check without an acknowledgment. Missing or inadequate coverage requires a failure verdict.
+The scheduler freezes `verification_plan.reuse` only when the independent challenger supplied matching evidence. The verifier sees eligible IDs in the envelope and the exact selector and hypothesis inside each challenge receipt. The full plan remains on the Task. The verifier can inspect each named assertion and receipt in completed dependencies, set `"reviewed_challenge":"T-..."` to `reuse.task` and omit tests listed under `reuse.eligible`. The verifier can still resubmit any eligible case, or run every check without an acknowledgment. Missing or inadequate coverage requires a failure verdict.
 
 Behavior, protected invariants, mandatory QA, recorded failures, pinned revision variations and sensitive timing or state checks (overlap, shutdown, cache freshness, atomicity, recovery and mode isolation) require fresh verifier execution. New probes and reviewed evidence together must pass the same distinct-selector and revision rules. Standard verification without a challenge always runs its own tests.
 
