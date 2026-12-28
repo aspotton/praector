@@ -82,7 +82,7 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 	// Keep strong cues (including sensitive paths) even for a one-line edit.
 	// A cosmetic edit in an API directory alone need not trigger two roles.
 	normalize := strings.NewReplacer("_", " ", "-", " ", "/", " ")
-	added, limits := productionCues(diff)
+	added, limits, sqlWriteDetected := productionCues(diff)
 	var production []string
 	for _, file := range paths {
 		if productionPath(file) {
@@ -98,7 +98,7 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 		strictRisk = apiPath.ReplaceAllString(normalize.Replace(production[0]), " ") + " " + content
 	}
 	plan.Checks["behavior"] = "Exercise the integrated behavior through a real caller, including supported optional inputs. Assert the expected output."
-	database := databaseChange.MatchString(risk)
+	database := sqlWriteDetected || databaseChange.MatchString(risk)
 	if level == "strict" || database || strictChange.MatchString(strictRisk) {
 		plan.Level = "strict"
 	}
@@ -111,7 +111,7 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 	plan.addInteractionChecks(risk)
 	// Add a complementary assertion only for an uncovered behavior. Never
 	// truncate concrete boundary, interaction or mandatory QA obligations.
-	if database && writeChange.MatchString(content) && plan.Checks["atomicity"] == "" {
+	if database && (sqlWriteDetected || writeChange.MatchString(content)) && plan.Checks["atomicity"] == "" {
 		plan.Checks["persistence"] = "Read the committed change through a fresh connection. Verify unrelated rows are intact and a rejected write leaves no partial state."
 	}
 	if len(plan.Checks) == 1 && featureChange.MatchString(objective) {

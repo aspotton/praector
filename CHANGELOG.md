@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Recognize SQL writes in added production statements and string literals even when no database is named in the objective. Preserve the separate numeric limit checks and avoid duplicating transaction coverage.
+
 - Required a named failure before a test run can trigger repair. Missing selections, skips, setup errors and package failures now block verification for retry without pinning an unrelated test. Project adapters can report a confirmed failure with `FAIL <identifier>` and exit 1.
 
 - Removed duplicate plan, probe and hypothesis text from verification prompts. Stored contracts and execution logs remain complete.

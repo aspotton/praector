@@ -56,6 +56,7 @@ Praector examines the objective, changed paths and added production lines. This 
 | --- | --- |
 | Non-basic candidate | `behavior` exercises a real caller. Each mandatory QA directive adds its own ID. |
 | Database, storage, concurrency, API, cache or recovery | At least strict. |
+| SQL write or recognized database write | `persistence` verifies a fresh read and rejected write, unless `atomicity` already requires rollback and retry. |
 | Recognized positive numeric limit, cap or batch size | `boundary:N` covers N−1, N and N+1. Separate declarations with the same value can add `:2`, `:3` and so on. Use bounded simulations for impractical sizes. |
 | Database plus item capacity | `downstream_budget` accounts for fixed arguments, optional context and per-item cost. Force the large-input path. |
 | Comparison, parity, fingerprint or validation | Distinct `reject_change` and `preserve_equivalence` selectors exercise both sides of the checker. |
@@ -70,6 +71,8 @@ Praector examines the objective, changed paths and added production lines. This 
 | Sensitive operations such as authorization, destructive writes or payments | Critical, including `invariant`. |
 
 A single-line integer expression such as `maxResponse = 8 << 20` yields a check at 8,388,608 bytes. Check descriptions include the declaration, location and inferred unit. Bounds support literals, parentheses, addition, subtraction, multiplication, exact division and shifts within a nonnegative signed 64-bit range. Expressions longer than 128 bytes, unknown names, overflow and fractional results are skipped. Heuristic units distinguish bytes, tokens, durations and operation counts from item capacities. Only the latter contribute to database parameter checks. Review inferred units, multiline expressions and runtime limits manually and capture missing obligations with mandatory QA.
+
+Praector recognizes common `INSERT INTO`, `INSERT OR IGNORE`, `REPLACE INTO`, `UPDATE … SET` and `DELETE FROM` statements in added production code. A statement can establish the database risk even when the receiver is simply `conn`. The scanner handles quoted strings, Go raw strings, Python triple quotes and added SQL file lines. It screens out SQL comments and quoted values. Numeric assignments inside a query do not create application capacity checks. A diff may omit a statement’s context. For dynamically constructed SQL, ORM calls or writes hidden behind helpers, give the critic an explicit mandatory QA requirement for persistence.
 
 For example, a public limit of 50,000 rows does not imply that the database accepts that many parameters in a statement. With a fixture limit of 32,766, two fixed parameters and one per row, the effective batch holds 32,764 rows. Add a third fixed parameter and the capacity drops to 32,763. Test both sides of each effective boundary with consistent ordering, full results and forced fallback. Also exercise 49,999, 50,000 and 50,001 at the public interface.
 
