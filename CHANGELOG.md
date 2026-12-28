@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Stream large SQL writes to Dolt through standard input so multi-finding verification results survive command-line size limits. Added a large evidence round-trip test.
+
 - Refined risk classification with source locations, inferred units and bounded integer arithmetic. Excluded fixture limits and added explicit checks for overlap, rollback, deduplication, cache freshness, recovery, provenance, mode isolation and shutdown.
 
 - Carried operator findings and failed integrated checks into revision plans. Each finding requires a reproducer, independent variation, positive control and alternate caller. The verifier reruns the challenge variation and previously failing selectors. Added same-commit revision and replay tests.

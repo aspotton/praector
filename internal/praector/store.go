@@ -217,6 +217,17 @@ func (s *Store) QueryMany(queries ...string) ([]Rows, error) {
 }
 
 func (s *Store) mutateLocked(q string) error {
+	// A multi-finding verification result can exceed the OS single-argument
+	// limit. Use the bootstrap script transport for large writes. Leave room
+	// for Windows command-line quoting, even with densely quoted JSON.
+	const inlineSQLBytes = 12 << 10
+	if len(q) > inlineSQLBytes {
+		if !strings.HasSuffix(strings.TrimSpace(q), ";") {
+			q += ";"
+		}
+		_, err := s.run([]string{s.Dolt, "sql"}, q+"\n", true)
+		return err
+	}
 	_, err := s.run([]string{s.Dolt, "sql", "-q", q}, "", true)
 	return err
 }
