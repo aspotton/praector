@@ -75,8 +75,8 @@ func TestManagedProbeExecution(t *testing.T) {
 	git("init", "-q")
 	for file, body := range map[string]string{
 		"go.mod":        "module fixture\n\ngo 1.23\n",
-		"check_test.go": "package fixture\nimport \"testing\"\nfunc TestPass(t *testing.T){}\nfunc TestFail(t *testing.T){t.Fatal()}\nfunc TestSkip(t *testing.T){t.Skip()}\n",
-		"test_case.py":  "import pytest\ndef test_yes(): pass\ndef test_no(): pytest.skip()\n",
+		"check_test.go": "package fixture\nimport \"testing\"\nfunc TestPass(t *testing.T){t.Run(\"one.two\", func(t *testing.T){})}\nfunc TestFail(t *testing.T){t.Fatal()}\nfunc TestSkip(t *testing.T){t.Skip()}\n",
+		"test_case.py":  "import pytest\ndef test_yes(): pass\n@pytest.mark.parametrize(\"x\", [1, 2])\ndef test_parameter(x): assert x > 0\ndef test_no(): pytest.skip()\n",
 	} {
 		if e := os.WriteFile(filepath.Join(root, file), []byte(body), 0600); e != nil {
 			t.Fatal(e)
@@ -100,13 +100,15 @@ func TestManagedProbeExecution(t *testing.T) {
 	}
 	for i, tc := range []struct{ runner, target, status string }{
 		{"go", ".::TestMissing", "unconfirmed"}, {"go", ".::TestSkip", "unconfirmed"}, {"go", ".::TestFail", "failed"}, {"go", ".::TestPass", "passed"},
+		{"go", ".::TestPass/one.two", "passed"}, {"go", ".::TestPass/missing", "unconfirmed"},
+		{"pytest", "test_case.py::test_parameter[2]", "passed"},
 		{"pytest", "test_case.py::test_yes", "passed"}, {"pytest", "test_case.py::test_no", "unconfirmed"},
 	} {
 		if tc.runner == "pytest" && exec.Command("python3", "-c", "import pytest").Run() != nil {
 			t.Log("pytest unavailable")
 			continue
 		}
-		rs, err := s.runProbes(project, Row{"id": "T-probe", "base_commit": head}, Row{"id": "A", "attempt_no": i + 1}, []Probe{{"behavior", tc.runner, tc.target, "case", "expected"}})
+		rs, err := s.runProbes(project, Row{"id": "T-probe", "base_commit": head}, Row{"id": "A", "attempt_no": i + 1}, []Probe{{"behavior", tc.runner, tc.target, "case", "expected"}}, nil)
 		if len(rs) != 1 || rs[0].Status != tc.status || (err == nil) != (tc.status == "passed") {
 			t.Fatalf("%s %+v %v", tc.target, rs, err)
 		}
@@ -140,7 +142,7 @@ func TestVerificationPR66RegressionContract(t *testing.T) {
 	for k, v := range p.Checks {
 		probes = append(probes, Probe{k, "project", k, v, "expected result"})
 	}
-	r := Row{"verdict": "pass", "hypotheses": []string{"fixed query inputs reduce the SQL variable budget"}, "probes": probes}
+	r := Row{"verdict": "pass", "hypotheses": fixtureHypotheses(probes), "probes": probes}
 	if _, err := proposedChecks(task, r); err != nil {
 		t.Fatal(err)
 	}

@@ -42,7 +42,7 @@ Praector currently provides:
 - orchestration state/history in **Dolt**, with `depends_on` maintained as an acyclic DAG;
 - isolated Git branches/worktrees, with human-readable Praector-generated commit subjects and durable provenance trailers;
 - independent implementation review, semantic repair, and fresh post-repair review lineage;
-- [integrated verification](docs/VERIFICATION.md) with risk-based challenge, exact test execution and commit-bound evidence;
+- [integrated verification](docs/VERIFICATION.md) with risk-based challenge, distinct named tests for each check and commit-bound evidence;
 - first-class GitHub pull-request publication of reviewed Collection integration branches through `gh`;
 - explicit human/policy acceptance into the base branch;
 - durable revisions when acceptance finds a defect before merge.

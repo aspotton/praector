@@ -163,7 +163,7 @@ The implementation reviewer re-reads the integrated candidate rather than trusti
 
 ## Challenge and verify
 
-The challenger starts without completed dependency summaries. It must give concrete hypotheses before proposing tests. The verifier reconciles prior findings with the integrated result. Both inspect assertions, branch reachability and controls, then propose exact selectors. Praector alone records execution evidence. A basic verify Task runs without OpenCode. See [integrated verification](VERIFICATION.md) for the policy matrix and JSON contract.
+The challenger starts without completed dependency summaries. It must link each concrete hypothesis to its own executable probe through the check ID. The verifier reconciles prior findings with the integrated result. Both inspect assertions, branch reachability and controls, then propose exact selectors. Praector alone records execution evidence. A basic verify Task runs without OpenCode. See [integrated verification](VERIFICATION.md) for the policy matrix and JSON contract.
 
 ## Prompt composition
 

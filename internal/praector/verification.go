@@ -11,9 +11,13 @@ import (
 	"strings"
 )
 
+// Unversioned plans were already frozen before per-check hypotheses.
+const verificationContract = 2
+
 // VerificationPlan is frozen in a scheduler-owned Task, independent of the
 // proposed tests. A worker cannot drop a requirement by omitting it in a result.
 type VerificationPlan struct {
+	Contract   int               `json:"contract,omitempty"`
 	Generation string            `json:"generation"`
 	Head       string            `json:"head"`
 	Level      string            `json:"level"`
@@ -52,7 +56,7 @@ func documentationFile(path string) bool {
 // Diff contains changed lines, never the full files. Limit cues are taken
 // from executable additions, not tests, removed lines or surrounding context.
 func verificationPlan(objective, level string, paths []string, diff string, tasks Rows) VerificationPlan {
-	plan := VerificationPlan{Level: "standard", Checks: map[string]string{}}
+	plan := VerificationPlan{Contract: verificationContract, Level: "standard", Checks: map[string]string{}}
 	docs := len(paths) > 0
 	for _, path := range paths {
 		docs = docs && documentationFile(path)
@@ -158,7 +162,7 @@ func verificationGeneration(tasks Rows) string {
 func taskVerificationPlan(task Row) (VerificationPlan, error) {
 	var p VerificationPlan
 	err := json.Unmarshal([]byte(S(task, "reason")), &p)
-	if err != nil || (p.Level != "basic" && p.Level != "standard" && !p.needsChallenge()) || p.Generation == "" || p.Head == "" || p.Head != S(task, "base_commit") || (p.Level != "basic" && len(p.Checks) == 0) {
+	if err != nil || (p.Contract != 0 && p.Contract != verificationContract) || (p.Level != "basic" && p.Level != "standard" && !p.needsChallenge()) || p.Generation == "" || p.Head == "" || p.Head != S(task, "base_commit") || (p.Level != "basic" && len(p.Checks) == 0) {
 		return p, fmt.Errorf("invalid verification contract for %s", S(task, "id"))
 	}
 	return p, nil

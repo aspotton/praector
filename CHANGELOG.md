@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Bound each challenge hypothesis to a distinct executed check and its scheduler receipt. Added exact Go subtest and pytest parameter selectors, with coverage and tampering tests. Previously frozen plans keep their original contract.
+
 - Added risk-based verification for new implementation Collections. Independent challenge and final verification use the integration commit, named Go, pytest or project tests, scheduler-recorded results and up to two automatic repair cycles. Existing Collections keep their previous rules.
 - Added numeric boundary and downstream parameter checks, paired corruption and equivalence controls, mandatory QA coverage, explicit external oracle identity and reusable project guidance from failures.
 - Added a verification summary to Collection inspection and PR plans. PR delivery and direct acceptance check the verified commit. Updated role contracts, operating instructions, diagrams and regression coverage.

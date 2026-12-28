@@ -65,7 +65,7 @@ Read-only strategic technical advisor. It reasons through difficult tradeoffs an
 
 ### `challenge` and `verify`
 
-These read-only roles belong to the scheduler. Do not delegate them with `task request`. The Envelope includes `verification_level` for new Collections and a frozen `verification_plan` for those two roles. The challenger receives no completed dependency summaries. Both require structured verdicts. A free-text exit cannot pass.
+These read-only roles belong to the scheduler. Do not delegate them with `task request`. The Envelope includes `verification_level` for new Collections and a frozen `verification_plan` for those two roles. The challenger receives no completed dependency summaries. Both require structured verdicts. In [contract 2](VERIFICATION.md#worker-result-and-runners), each check needs a distinct selector and each challenge claim must identify its check, invariant, trigger, path and observable. A free-text exit cannot pass.
 
 ## Built-in profile prompts
 

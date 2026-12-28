@@ -29,7 +29,7 @@ flowchart TD
     B --> C{"Effective level"}
     C -->|Basic| D["Record review-only decision"]
     C -->|Standard| E["Verify integrated behavior"]
-    C -->|Strict or critical| F["Challenge assumptions and run probes"]
+    C -->|Strict or critical| F["Bind hypotheses to distinct probes"]
     F -->|Pass| E
     F -->|Fail| G{"Repair budget left?"}
     E -->|Fail| G
@@ -60,7 +60,7 @@ For a database comparison tool, corrupt a stored fingerprint while keeping sourc
 
 ## Worker result and runners
 
-A minimal standard verification proposal follows. Add one entry per additional required key. Challenge passes also require a nonempty `hypotheses` array of nonblank strings. Each scenario and expected value is limited to 4,096 bytes.
+A minimal standard verification proposal follows. Add one entry per additional required key. New plans carry `contract: 2`. Every check needs a distinct selector within each role. One test may cover multiple inputs for the same check. Use independently selectable named cases for different checks. Selecting the parent as well as one of its cases, or repeating a selector under another path spelling, fails validation. Previously frozen plans without a contract field retain their original string hypotheses and selector rules. Each scenario, expected value and hypothesis description is limited to 4,096 bytes.
 
 ```json
 {
@@ -79,10 +79,24 @@ A minimal standard verification proposal follows. Add one entry per additional r
 }
 ```
 
+A passing challenge adds a `hypotheses` array with exactly one entry per check. For the example above, the entry could be
+
+```json
+{
+  "check": "behavior",
+  "invariant": "Optional context preserves result order",
+  "trigger": "Context requires splitting the query across batches",
+  "path": "search.Lookup through the batched reader",
+  "observable": "The public result contains every ID once in reference order"
+}
+```
+
+The scheduler rejects missing, repeated or unbound claims. It stores the claim with its probe in the private log and receipt. Acceptance and PR delivery recheck that binding. The verifier independently inspects whether each named test actually exercises the trigger and asserts the result. Different names alone cannot establish semantic independence.
+
 | Runner | Target example | Positive signal required in addition to exit zero |
 | --- | --- | --- |
-| `go` | `.::TestLookup` or `./internal/search::TestLookupOrder` | An exact passing test event from uncached `go test -json`. |
-| `pytest` | `tests/test_search.py::test_order` or `tests/test_search.py::TestLookup::test_order` | A passing pytest summary for the selected node or its parameterizations. |
+| `go` | `.::TestLookup` or `./internal/search::TestLookupOrder/over` | An exact passing test event from uncached `go test -json`. |
+| `pytest` | `tests/test_search.py::test_order` or `tests/test_search.py::TestLookup::test_order[over]` | A passing pytest summary for the selected node or its parameterizations. |
 | `project` | `lookup-order` | The operator's executable returns exactly `PASS lookup-order` on stdout, ignoring surrounding whitespace. |
 
 For another language or special setup, install an executable at `$PRAECTOR_HOME/verification/<project-id>/run` (`run.exe` on Windows). It receives one identifier as its sole argument and runs in the disposable checkout. Map known identifiers to fixed tests, fail unknown identifiers, check actual selection and results, then print the positive signal only on success. Do not evaluate the identifier as shell input. Project identifiers for tests start with an ASCII letter or digit and allow letters, digits, dots, colons, underscores and hyphens up to 128 characters. A worker cannot submit a script or a receipt.

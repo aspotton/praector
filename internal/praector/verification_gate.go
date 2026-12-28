@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"reflect"
 	"strings"
 )
 
@@ -30,18 +30,14 @@ func verifiedResult(t Row, p VerificationPlan) bool {
 	if p.Level == "basic" {
 		return S(t, "profile") == "verify" && B(r, "scheduler_only") && len(p.Checks) == 0
 	}
-	if S(t, "profile") == "challenge" && !verificationNotes(r["hypotheses"]) {
+	proposal, err := passingProposal(t, p, r)
+	if err != nil {
 		return false
 	}
 	var receipts []Receipt
 	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(p.Checks) {
 		return false
 	}
-	var proposed []Probe
-	if json.Unmarshal([]byte(JSONDumps(r["probes"])), &proposed) != nil {
-		return false
-	}
-	var probes []Probe
 	for i, x := range receipts {
 		digest, e := hex.DecodeString(x.Digest)
 		if e != nil || len(digest) != 32 || x.Commit != p.Head || x.Attempt != S(r, "attempt_id") {
@@ -50,9 +46,11 @@ func verifiedResult(t Row, p VerificationPlan) bool {
 		if x.Artifact != fmt.Sprintf("probe-%03d.json", i+1) || x.Status != "passed" || x.Exit == nil || *x.Exit != 0 {
 			return false
 		}
-		probes = append(probes, x.Probe)
+		if x.Probe != proposal.probes[i] || !reflect.DeepEqual(x.Hypothesis, proposal.hypotheses[x.Check]) {
+			return false
+		}
 	}
-	return validateChecks(p, probes) == nil && slices.Equal(probes, proposed)
+	return true
 }
 
 func decideVerification(c Row, tasks Rows) (d verificationDecision) {
@@ -197,11 +195,11 @@ func (s *Scheduler) finishVerification(project, task, attempt Row, cleanExit boo
 	if err == nil && plan.Level == "basic" {
 		r = Row{"status": "complete", "verdict": "pass", "scheduler_only": true, "summary": "Basic policy retained independent implementation review. No additional tests executed."}
 	} else if err == nil {
-		var probes []Probe
-		probes, err = proposedChecks(task, r)
-		if err == nil && len(probes) > 0 {
+		var proposal *proposal
+		proposal, err = proposedChecks(task, r)
+		if err == nil && proposal != nil {
 			var rs []Receipt
-			rs, err = s.runProbes(project, task, attempt, probes)
+			rs, err = s.runProbes(project, task, attempt, proposal.probes, proposal.hypotheses)
 			if err != nil && len(rs) > 0 {
 				last := rs[len(rs)-1]
 				if last.Status == "failed" || last.Status == "unconfirmed" {

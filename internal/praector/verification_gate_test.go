@@ -89,7 +89,10 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		for k, v := range plan.Checks {
 			probes = append(probes, Probe{k, "project", k, v, "matches the independent oracle"})
 		}
-		proposal := Row{"status": "complete", "verdict": "pass", "hypotheses": []string{"context exceeds parameter budget"}, "probes": probes}
+		proposal := Row{"status": "complete", "verdict": "pass", "probes": probes}
+		if S(task, "profile") == "challenge" {
+			proposal["hypotheses"] = fixtureHypotheses(probes)
+		}
 		if fail {
 			proposal = Row{"status": "complete", "verdict": "fail", "summary": "optional context omitted", "findings": []string{"fixture exceeded parameter budget"}}
 		}
@@ -115,6 +118,16 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 		t.Fatalf("got %s: %+v", state, decideVerification(c, tasks))
 	}
 	check(requireVerifiedHead(c, tasks, head))
+	tampered := list()
+	for _, row := range tampered {
+		if S(row, "id") == S(challenge, "id") {
+			r := M(row, "result")
+			r["hypotheses"].([]any)[0].(map[string]any)["trigger"] = "changed after execution"
+		}
+	}
+	if requireVerifiedHead(c, tampered, head) == nil {
+		t.Fatal("changed challenge accepted")
+	}
 	if requireVerifiedHead(c, tasks, "other") == nil {
 		t.Fatal("reused evidence on another commit")
 	}
