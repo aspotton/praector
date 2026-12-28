@@ -59,7 +59,7 @@ func TestProbeSelectorAndControls(t *testing.T) {
 	}
 }
 
-func TestManagedProbeExecution(t *testing.T) {
+func managedProbeFixture(t *testing.T) (*Scheduler, Row, string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX fixture")
 	}
@@ -75,7 +75,7 @@ func TestManagedProbeExecution(t *testing.T) {
 	git("init", "-q")
 	for file, body := range map[string]string{
 		"go.mod":        "module fixture\n\ngo 1.23\n",
-		"check_test.go": "package fixture\nimport \"testing\"\nfunc TestPass(t *testing.T){t.Run(\"one.two\", func(t *testing.T){})}\nfunc TestFail(t *testing.T){t.Fatal()}\nfunc TestSkip(t *testing.T){t.Skip()}\n",
+		"check_test.go": "package fixture\nimport \"testing\"\nfunc TestPass(t *testing.T){t.Run(\"one.two\", func(t *testing.T){});t.Run(\"three\",func(t *testing.T){})}\nfunc TestOther(t *testing.T){}\nfunc TestFail(t *testing.T){t.Fatal()}\nfunc TestSkip(t *testing.T){t.Skip()}\n",
 		"test_case.py":  "import pytest\ndef test_yes(): pass\n@pytest.mark.parametrize(\"x\", [1, 2])\ndef test_parameter(x): assert x > 0\ndef test_no(): pytest.skip()\n",
 	} {
 		if e := os.WriteFile(filepath.Join(root, file), []byte(body), 0600); e != nil {
@@ -98,6 +98,12 @@ func TestManagedProbeExecution(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(root, "check_test.go"), []byte("bad checkout"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	return &s, project, head
+}
+
+func TestManagedProbeExecution(t *testing.T) {
+	s, project, head := managedProbeFixture(t)
+	cfg := s.Cfg
 	for i, tc := range []struct{ runner, target, status string }{
 		{"go", ".::TestMissing", "unconfirmed"}, {"go", ".::TestSkip", "unconfirmed"}, {"go", ".::TestFail", "failed"}, {"go", ".::TestPass", "passed"},
 		{"go", ".::TestPass/one.two", "passed"}, {"go", ".::TestPass/missing", "unconfirmed"},
@@ -112,13 +118,13 @@ func TestManagedProbeExecution(t *testing.T) {
 		if len(rs) != 1 || rs[0].Status != tc.status || (err == nil) != (tc.status == "passed") {
 			t.Fatalf("%s %+v %v", tc.target, rs, err)
 		}
-		if _, e = os.Stat(filepath.Join(cfg.ArtifactsDir("T-probe", i+1), rs[0].Artifact)); e != nil {
+		if _, e := os.Stat(filepath.Join(cfg.ArtifactsDir("T-probe", i+1), rs[0].Artifact)); e != nil {
 			t.Fatal(e)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if _, _, _, e := executeProbe(ctx, []string{"sleep", "5"}, root); e == nil {
+	if _, _, _, e := executeProbe(ctx, []string{"sleep", "5"}, S(project, "root_path")); e == nil {
 		t.Fatal("timeout lost")
 	}
 }

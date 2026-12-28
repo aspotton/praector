@@ -69,6 +69,8 @@ These read-only roles belong to the scheduler. Do not delegate them with `task r
 
 For [revision groups](VERIFICATION.md#revision-findings), include `before` in each challenge regression hypothesis. The verifier submits each pinned variation verbatim. Each role reruns any previously failed selector.
 
+For contract 3, use `isolate` with an array of selected check IDs when cases need independent process or filesystem state. Compatible Go and pytest cases can share a process. Each still needs a passing result.
+
 ## Built-in profile prompts
 
 Solution selection guides engineering decisions within each role's authority. Finding that existing behavior meets the objective still requires evidence and the usual result submission. All planning, verification, and review requirements remain in force.

@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Batched compatible Go and pytest selectors with per-case pass signals and a shared log. Kept clean checkouts for sensitive probes, prior failures, project adapters and explicit isolation requests.
+
 - Matched revision cases to individual findings. Regressions remain required. Variations, controls and alternate callers now depend on the reported risk.
 
 - Made verification proportional to the affected behavior. Narrow copy edits can avoid incidental API escalation. New options and database writes get targeted checks. Preserved mandatory QA and frozen plans.

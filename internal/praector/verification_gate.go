@@ -38,12 +38,23 @@ func verifiedResult(t Row, p VerificationPlan) bool {
 	if json.Unmarshal([]byte(JSONDumps(r["receipts"])), &receipts) != nil || len(receipts) != len(p.Checks) {
 		return false
 	}
+	batches, err := probeBatches(p, r, proposal.probes)
+	if err != nil {
+		return false
+	}
+	for _, b := range batches {
+		for _, i := range b {
+			if receipts[i].Artifact != fmt.Sprintf("probe-%03d.json", b[0]+1) || receipts[i].Digest != receipts[b[0]].Digest {
+				return false
+			}
+		}
+	}
 	for i, x := range receipts {
 		digest, e := hex.DecodeString(x.Digest)
 		if e != nil || len(digest) != 32 || x.Commit != p.Head || x.Attempt != S(r, "attempt_id") {
 			return false
 		}
-		if x.Artifact != fmt.Sprintf("probe-%03d.json", i+1) || x.Status != "passed" || x.Exit == nil || *x.Exit != 0 {
+		if x.Status != "passed" || x.Exit == nil || *x.Exit != 0 {
 			return false
 		}
 		if x.Probe != proposal.probes[i] || !reflect.DeepEqual(x.Hypothesis, proposal.hypotheses[x.Check]) {

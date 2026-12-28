@@ -513,7 +513,7 @@ Examples:
 
 ## Integrated verification tests
 
-Keep plan assembly and the generation digest in `verification.go`, expression and interaction rules in `verification_limits.go` and `verification_interactions.go`, the shared terminal decision and staging in `verification_gate.go`, revision grouping and replay rules in `verification_revision.go`, and fixed runner protocols in `probes.go`. Update the [verification matrix](VERIFICATION.md) whenever check IDs or interpretation change. Large verification results use the Dolt bootstrap stdin transport for SQL mutations over 12 KiB. Include an oversized, quoted result in storage tests. Keep the snapshot query count constant and treat model-supplied outcomes as untrusted.
+Keep plan assembly and the generation digest in `verification.go`, expression and interaction rules in `verification_limits.go` and `verification_interactions.go`, the shared terminal decision and staging in `verification_gate.go`, revision grouping and replay rules in `verification_revision.go`, and fixed runner protocols and batching in `probes.go` and `probe_batch.go`. Update the [verification matrix](VERIFICATION.md) whenever check IDs or interpretation change. Large verification results use the Dolt bootstrap stdin transport for SQL mutations over 12 KiB. Include an oversized, quoted result in storage tests. Keep the snapshot query count constant and treat model-supplied outcomes as untrusted.
 
 ```bash
 go test ./internal/praector -run 'Test(Verification|IntegratedVerification|BasicVerification|ManagedProbe|ProbeSelector)'

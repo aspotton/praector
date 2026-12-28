@@ -116,6 +116,9 @@ func passingProposal(t Row, plan VerificationPlan, r Row) (*proposal, error) {
 	if err := q.validateRevisions(S(t, "profile"), plan); err != nil {
 		return nil, err
 	}
+	if _, err := probeBatches(plan, r, probes); err != nil {
+		return nil, err
+	}
 	return q, nil
 }
 
@@ -179,39 +182,8 @@ func (p Probe) selection() (string, []string) {
 // Test protocols require a positive selection signal. Zero exits alone
 // (including 'no tests to run') can never produce successful receipts.
 func probePassed(p Probe, output []byte) bool {
-	if p.Runner == "go" {
-		name := goTarget.FindStringSubmatch(p.Target)[2]
-		pass := false
-		for _, line := range bytes.Split(output, []byte("\n")) {
-			var event struct{ Action, Test string }
-			if json.Unmarshal(line, &event) != nil {
-				continue
-			}
-			if event.Action == "skip" || event.Action == "fail" {
-				return false
-			}
-			if event.Test == name && event.Action == "pass" {
-				pass = true
-			}
-		}
-		return pass
-	}
-	if p.Runner == "pytest" {
-		pass := false
-		for _, line := range strings.Split(string(output), "\n") {
-			if strings.HasPrefix(line, "PASSED "+p.Target) {
-				suffix := strings.TrimPrefix(line, "PASSED "+p.Target)
-				if suffix == "" || strings.HasPrefix(suffix, "[") {
-					pass = true
-				}
-			}
-			if strings.HasPrefix(line, "SKIPPED ") || strings.HasPrefix(line, "XFAIL ") || strings.HasPrefix(line, "XPASS ") {
-				return false
-			}
-		}
-		return pass
-	}
-	return strings.TrimSpace(string(output)) == "PASS "+p.Target
+	ok, _ := probeBatch{0}.outcome([]Probe{p}, output)
+	return ok
 }
 
 func (p Probe) command(cfg GlobalConfig, pid string) ([]string, error) {
@@ -324,8 +296,22 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypoth
 	if _, err = Run(ctx, []string{git, "clone", "--quiet", "--local", "--shared", "--no-checkout", "--", repo, cwd}, tmp, nil, "", true); err != nil {
 		return nil, err
 	}
+	var plan VerificationPlan
+	if S(task, "reason") != "" {
+		plan, err = taskVerificationPlan(task)
+		if err != nil {
+			return nil, err
+		}
+	}
+	batches, err := probeBatches(plan, M(task, "result"), probes)
+	if err != nil {
+		return nil, err
+	}
+	// Partial failures return only executed evidence, with the failed
+	// selector last. Successful results retain original proposal order.
 	var receipts []Receipt
-	for i, p := range probes {
+	ordered := make([]Receipt, len(probes))
+	for _, batch := range batches {
 		if ctx.Err() != nil {
 			return receipts, ctx.Err()
 		}
@@ -335,30 +321,44 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypoth
 		if _, err = Run(ctx, []string{git, "clean", "-ffdxq"}, cwd, nil, "", true); err != nil {
 			return receipts, err
 		}
-		cmd, e := p.command(s.Cfg, pid)
+		cmd, e := batch.command(probes, s.Cfg, pid)
 		if e != nil {
 			return receipts, e
 		}
 		code, out, stderr, runErr := executeProbe(ctx, cmd, cwd)
+		selected, failed := batch.outcome(probes, out)
+		first := probes[batch[0]]
 		status := "failed"
-		if p.Runner == "pytest" && (code == 2 || code == 3 || bytes.Contains(stderr, []byte("No module named pytest"))) {
-			status = "unavailable"
-		}
-		if runErr != nil && code == 0 {
-			status = "unavailable"
-		} else if runErr == nil && code == 0 && probePassed(p, out) {
-			status = "passed"
-		} else if runErr == nil && code == 0 {
-			status = "unconfirmed"
-		} else if ctx.Err() != nil {
+		switch {
+		case ctx.Err() != nil:
 			status = "timeout"
-		} else if code < 0 {
+		case code < 0 || (runErr != nil && code == 0):
 			status = "unavailable"
+		case first.Runner == "pytest" && (code == 2 || code == 3 || bytes.Contains(stderr, []byte("No module named pytest"))):
+			status = "unavailable"
+		case code == 0 && selected:
+			status = "passed"
+		case code == 0:
+			status = "unconfirmed"
 		}
-		log := fmt.Sprintf("probe-%03d.json", i+1)
-		record := Row{"command": cmd, "probe": p, "exit_code": code, "status": status, "stdout": string(out), "stderr": string(stderr), "commit": head, "attempt": aid}
-		if h := hypotheses[p.Check]; h != nil {
-			record["hypothesis"] = h
+		log := fmt.Sprintf("probe-%03d.json", batch[0]+1)
+		record := Row{"command": cmd, "exit_code": code, "status": status, "stdout": string(out), "stderr": string(stderr), "commit": head, "attempt": aid}
+		if len(batch) == 1 {
+			record["probe"] = first
+			if h := hypotheses[first.Check]; h != nil {
+				record["hypothesis"] = h
+			}
+		} else {
+			var members []Probe
+			var claims []*Hypothesis
+			for _, idx := range batch {
+				p := probes[idx]
+				members = append(members, p)
+				if h := hypotheses[p.Check]; h != nil {
+					claims = append(claims, h)
+				}
+			}
+			record["probes"], record["hypotheses"] = members, claims
 		}
 		if runErr != nil {
 			record["error"] = runErr.Error()
@@ -367,10 +367,22 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypoth
 		if e = os.WriteFile(filepath.Join(dest, log), raw, 0600); e != nil {
 			return receipts, e
 		}
-		receipts = append(receipts, Receipt{Probe: p, Hypothesis: hypotheses[p.Check], Commit: head, Attempt: aid, Exit: &code, Status: status, Artifact: log, Digest: fmt.Sprintf("%x", sha256.Sum256(raw))})
+		digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 		if status != "passed" {
-			return receipts, fmt.Errorf("%s: %s %s %s (exit %d), inspect %s", p.Check, p.Runner, p.Target, status, code, filepath.Join(dest, log))
+			if failed < 0 || status == "timeout" || status == "unavailable" {
+				return receipts, fmt.Errorf("verification batch %s (exit %d), inspect %s", status, code, filepath.Join(dest, log))
+			}
+			batch = probeBatch{failed}
+		}
+		for _, idx := range batch {
+			p := probes[idx]
+			x := Receipt{Probe: p, Hypothesis: hypotheses[p.Check], Commit: head, Attempt: aid, Exit: &code, Status: status, Artifact: log, Digest: digest}
+			receipts = append(receipts, x)
+			ordered[idx] = x
+			if status != "passed" {
+				return receipts, fmt.Errorf("%s: %s %s %s (exit %d), inspect %s", p.Check, p.Runner, p.Target, status, code, filepath.Join(dest, log))
+			}
 		}
 	}
-	return receipts, nil
+	return ordered, nil
 }
