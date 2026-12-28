@@ -218,7 +218,7 @@ func (s *Scheduler) finishVerification(project, task, attempt Row, cleanExit boo
 			rs, err = s.runProbes(project, task, attempt, proposal.probes, proposal.hypotheses)
 			if err != nil && len(rs) > 0 {
 				last := rs[len(rs)-1]
-				if last.Status == "failed" || last.Status == "unconfirmed" {
+				if last.Status == "failed" {
 					r["verdict"] = "fail"
 					r["summary"] = err.Error()
 					r["findings"] = []string{fmt.Sprintf("%s. Scenario: %s. Expected: %s", err, last.Scenario, last.Expected)}

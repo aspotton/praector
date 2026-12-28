@@ -32,8 +32,10 @@ flowchart TD
     C -->|Strict or critical| F["Bind hypotheses to distinct probes"]
     F -->|Pass| L["Review pinned evidence and select reruns"]
     L --> E
-    F -->|Fail| G{"Repair budget left?"}
-    E -->|Fail| G
+    F -->|Selection or runner error| M["Correct and retry the failed task"]
+    E -->|Selection or runner error| M
+    F -->|Confirmed failure| G{"Repair budget left?"}
+    E -->|Confirmed failure| G
     G -->|Yes| H["Repair and independently review"]
     H --> A
     G -->|No| I["Blocked"]
@@ -90,7 +92,7 @@ Each group, such as `revision:T-abc:1`, has a source Task and the reported issue
 
 For example, if competing jobs produced duplicates observable by another caller, force an actual overlap with a barrier. Vary the source by placing two duplicates in a single response. Keep distinct records as a positive control, then check what an independent reader observes. Use four separately selectable cases with different scenarios.
 
-When a scheduler receipt recorded a failed selector, both roles must rerun that selector somewhere in the new plan. Cite the recorded `failed_commit` in `before`. A prior nonzero exit can include a build failure. Check why it failed. Where no failed receipt exists, `before` is reviewer evidence, never a machine-confirmed historical run. The scheduler runs only the candidate. Missing tests must go through the ordinary bounded repair and review loop.
+When a scheduler receipt recorded a failed selector, both roles must rerun that selector somewhere in the new plan. Cite the recorded `failed_commit` in `before`. Inspect historical evidence from older runners, which could attribute a build failure to a selector. Where no failed receipt exists, `before` is reviewer evidence, never a machine-confirmed historical run. The scheduler runs only the candidate. If review establishes that the candidate lacks required coverage, report that finding explicitly. A misspelled test name alone cannot establish a coverage defect.
 
 ## Selective verification
 
@@ -141,7 +143,7 @@ The scheduler rejects missing, repeated or unbound claims. It stores the claim w
 | `pytest` | `tests/test_search.py::test_order` or `tests/test_search.py::TestLookup::test_order[over]` | A passing pytest summary for the selected node or its parameterizations. |
 | `project` | `lookup-order` | The operator's executable returns exactly `PASS lookup-order` on stdout, ignoring surrounding whitespace. |
 
-For another language or special setup, install an executable at `$PRAECTOR_HOME/verification/<project-id>/run` (`run.exe` on Windows). It receives one identifier as its sole argument and runs in the disposable checkout. Map known identifiers to fixed tests, fail unknown identifiers, check actual selection and results, then print the positive signal only on success. Do not evaluate the identifier as shell input. Project identifiers for tests start with an ASCII letter or digit and allow letters, digits, dots, colons, underscores and hyphens up to 128 characters. A worker cannot submit a script or a receipt.
+For another language or special setup, install an executable at `$PRAECTOR_HOME/verification/<project-id>/run` (`run.exe` on Windows). It receives one identifier as its sole argument and runs in the disposable checkout. Map known identifiers to fixed tests, fail unknown identifiers, check actual selection and results, then print the positive signal only on success. For an executed assertion failure, print exactly `FAIL <identifier>` to stdout and exit 1. Use a different exit or omit the signal for unknown checks and setup errors. Unmarked nonzero exits require a Task retry. Do not evaluate the identifier as shell input. Project identifiers for tests start with an ASCII letter or digit and allow letters, digits, dots, colons, underscores and hyphens up to 128 characters. A worker cannot submit a script or a receipt.
 
 The scheduler runs tests in a temporary local clone detached at the pinned commit. It resets and cleans the checkout before each process. Untracked test files, a checkout-local virtual environment and generated artifacts do not follow the candidate. Put Go and/or Python with pytest on the daemon's PATH as needed. The subprocess environment uses an allowlist and sets `PYTHONPATH=src`. All tests for one proposal share a fresh `task_timeout_seconds` budget. Each output stream is capped at 2 MiB per process. Missing selection, skips, failures, timeouts and excess output cannot pass.
 
@@ -164,6 +166,7 @@ praector result show T-ID
 Look for `verification_level` and the derived `verification` summary on the Collection. The Task's result includes the attempt, commit, test selector, exit code, outcome, artifact filename and SHA-256 digest. JSON logs under `$PRAECTOR_HOME/artifacts/<task-id>/attempt-<number>/` contain the command and captured output. PR bodies summarize successful selections. The receipt records the execution at that time. Delivery rechecks durable receipts and Git identity without rerunning tests or reading local logs.
 
 - A reproducible defect or missing regression gets a completed negative verdict. Supply `"verdict":"fail"` and `findings` as a nonempty array of strings describing input, expected output and observed failure. The scheduler starts up to two automatic implementation repairs per Collection, subject to normal request limits. Each needs independent review and new integrated verification. A third failed verdict holds the Collection at `VERIFICATION_FAILED`.
-- A runner that cannot start, an expired budget, or an infrastructure error fails the Task. Restore the runner or environment and use the normal failed-task retry path. The original verification plan remains pinned.
+- A runner can trigger a repair only with exit 1 and a matching Go test failure event, pytest `FAILED` summary or explicit project failure signal. A failing Go descendant counts against its selected parent. A package-level failure alone does not.
+- Missing or skipped cases, pytest collection and fixture errors, package build failures, timeouts and output limits fail the Task without consuming a repair. Inspect the batch log when the result has no individual failure receipt. Restore the runner or correct the selector on retry. The original verification plan stays pinned and delivery remains blocked until verification passes.
 - New completed implementation, review or acceptance revision work and changes to mandatory QA invalidate past evidence. If the integration ref moves outside Praector, delivery refuses the stale SHA. Reconcile the change through reviewed work. Use a revision for a completed, unaccepted Collection.
 - Failed gates and relevant operator revisions can write a deduplicated project memory of kind `verification_pattern`. Only fixed guidance is promoted. Detailed findings remain in Collection evidence and revision plans. Future critics receive accepted project memories.

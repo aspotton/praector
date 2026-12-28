@@ -190,8 +190,8 @@ func (p Probe) selection() (string, []string) {
 // Test protocols require a positive selection signal. Zero exits alone
 // (including 'no tests to run') can never produce successful receipts.
 func probePassed(p Probe, output []byte) bool {
-	ok, _ := probeBatch{0}.outcome([]Probe{p}, output)
-	return ok
+	status, _ := probeBatch{0}.outcome([]Probe{p}, output, 0)
+	return status == "passed"
 }
 
 func (p Probe) command(cfg GlobalConfig, pid string) ([]string, error) {
@@ -334,20 +334,16 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypoth
 			return receipts, e
 		}
 		code, out, stderr, runErr := executeProbe(ctx, cmd, cwd)
-		selected, failed := batch.outcome(probes, out)
 		first := probes[batch[0]]
-		status := "failed"
+		status, index := "unavailable", -1
+		var exitErr *exec.ExitError
 		switch {
 		case ctx.Err() != nil:
 			status = "timeout"
-		case code < 0 || (runErr != nil && code == 0):
-			status = "unavailable"
-		case first.Runner == "pytest" && (code == 2 || code == 3 || bytes.Contains(stderr, []byte("No module named pytest"))):
-			status = "unavailable"
-		case code == 0 && selected:
-			status = "passed"
-		case code == 0:
-			status = "unconfirmed"
+		case runErr == nil || errors.As(runErr, &exitErr):
+			// A start, pipe or output-limit error invalidates even a
+			// partial log containing a named failure.
+			status, index = batch.outcome(probes, out, code)
 		}
 		log := fmt.Sprintf("probe-%03d.json", batch[0]+1)
 		record := Row{"command": cmd, "exit_code": code, "status": status, "stdout": string(out), "stderr": string(stderr), "commit": head, "attempt": aid}
@@ -377,10 +373,10 @@ func (s *Scheduler) runProbes(project, task, attempt Row, probes []Probe, hypoth
 		}
 		digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 		if status != "passed" {
-			if failed < 0 || status == "timeout" || status == "unavailable" {
+			if index < 0 {
 				return receipts, fmt.Errorf("verification batch %s (exit %d), inspect %s", status, code, filepath.Join(dest, log))
 			}
-			batch = probeBatch{failed}
+			batch = probeBatch{index}
 		}
 		for _, idx := range batch {
 			p := probes[idx]

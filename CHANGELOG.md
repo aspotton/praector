@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Required a named failure before a test run can trigger repair. Missing selections, skips, setup errors and package failures now block verification for retry without pinning an unrelated test. Project adapters can report a confirmed failure with `FAIL <identifier>` and exit 1.
+
 - Removed duplicate plan, probe and hypothesis text from verification prompts. Stored contracts and execution logs remain complete.
 
 - Allowed a verifier to acknowledge eligible evidence from the matching challenge and run additional checks selectively. Pinned the source attempt and receipt digest through acceptance and PR delivery. Added fresh and reviewed counts to verification summaries.

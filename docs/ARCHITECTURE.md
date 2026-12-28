@@ -379,8 +379,10 @@ flowchart TD
     F -->|Strict or critical| G["Challenge and run selected tests"]
     F -->|Standard| H["Verify and run selected tests"]
     G -->|Review eligible evidence| H
-    G -->|Fail| I{"Under repair limit?"}
-    H -->|Fail| I
+    G -->|Selection or runner error| L["Correct and retry the failed task"]
+    H -->|Selection or runner error| L
+    G -->|Confirmed failure| I{"Under repair limit?"}
+    H -->|Confirmed failure| I
     I -->|Yes| C
     I -->|No| J["Blocked"]
     F -->|Basic| K["Complete"]
@@ -395,7 +397,7 @@ Historical failed reviews remain visible for provenance; they do not permanently
 
 ### Final candidate
 
-[Integrated verification](VERIFICATION.md) follows the existing implementation coverage, delivery and critic checks. A missing gate keeps a settled Collection running until the scheduler stages the next Task. A fresh implementation, review, operator revision or mandatory QA change invalidates prior evidence. The scheduler derives revision checks from completed Tasks in the existing snapshot. A verifier inherits required variations and the eligible receipt set from the current challenge. Delivery reconstructs these bindings from the completed challenge, including the source attempt and digest, without querying the live worktree for test evidence. The terminal predicate and delivery paths share `decideVerification`. A live Git lookup at the delivery boundary must agree with the recorded SHA. New PR pushes use the pinned object as the source of the refspec. Direct acceptance merges the resolved object after rechecking it.
+[Integrated verification](VERIFICATION.md) follows the existing implementation coverage, delivery and critic checks. A missing gate keeps a settled Collection running until the scheduler stages the next Task. A fresh implementation, review, operator revision or mandatory QA change invalidates prior evidence. The scheduler derives revision checks from completed Tasks in the existing snapshot. Only a confirmed test failure or a worker’s negative verdict starts implementation repair. An inconclusive run blocks delivery and permits a retry of the frozen plan. A verifier inherits required variations and the eligible receipt set from the current challenge. Delivery reconstructs these bindings from the completed challenge, including the source attempt and digest, without querying the live worktree for test evidence. The terminal predicate and delivery paths share `decideVerification`. A live Git lookup at the delivery boundary must agree with the recorded SHA. New PR pushes use the pinned object as the source of the refspec. Direct acceptance merges the resolved object after rechecking it.
 
 ## Gate traceability
 

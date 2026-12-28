@@ -250,12 +250,12 @@ A worker can submit a result while its OpenCode process is still alive.
 flowchart TD
     A["Read-only worker"] -->|Structured proposal| B["Verifying"]
     B -->|Clean exit and all probes pass| C["Complete with pass"]
-    B -->|Defect or unconfirmed test| D["Complete with fail"]
-    B -->|Runner unavailable or timeout| E["Failed task"]
+    B -->|Reported defect or confirmed test failure| D["Complete with fail"]
+    B -->|Missing, skipped or unavailable test or timeout| E["Failed task"]
     D --> F{"Two repairs already used?"}
     F -->|No| G["Implement, review and verify again"]
     F -->|Yes| H["Collection blocked"]
-    E --> I["Restore environment and retry"]
+    E --> I["Correct selection or environment and retry"]
 ```
 
 The session stays recoverable during managed test execution. Stale-session recovery returns unfinished work to READY. A manual retry preserves the frozen contract. The scheduler writes a `COLLECTION_VERIFICATION` event on finalization. Basic policy records a review-only decision without a worker or test run. See [integrated verification](VERIFICATION.md) for receipt fields and output limits.

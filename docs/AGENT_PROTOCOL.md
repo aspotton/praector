@@ -372,7 +372,7 @@ The planning stages (critic, plan review, advise) emit directives — planner di
 
 ### Integrated result
 
-Follow the [worker proposal and receipt protocol](VERIFICATION.md#worker-result-and-runners). A pass proposes exactly one named test per check. A fail supplies concrete findings. Only the scheduler may attach receipts after execution. For new external-conformance reviews, an exercised authoritative oracle must identify its `name`, `kind` and boolean `used` set to true. The documented durable exception path remains available.
+Follow the [worker proposal and receipt protocol](VERIFICATION.md#worker-result-and-runners). A pass proposes exactly one named test per check. A fail supplies concrete findings. Check missing coverage in the candidate before reporting it. A missing selector, skip or setup error needs a corrected proposal or runner on retry. Only the scheduler may attach receipts after execution. For new external-conformance reviews, an exercised authoritative oracle must identify its `name`, `kind` and boolean `used` set to true. The documented durable exception path remains available.
 
 ### Plan-review result
 

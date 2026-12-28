@@ -136,8 +136,10 @@ flowchart TD
     I -->|Review evidence and rerun required checks| J
     H -->|Basic| K["Collection complete"]
     J -->|Pass| K
-    I -->|Fail| L["Repair or block at limit"]
-    J -->|Fail| L
+    I -->|Selection or runner error| M["Correct and retry the failed task"]
+    J -->|Selection or runner error| M
+    I -->|Confirmed failure| L["Repair or block at limit"]
+    J -->|Confirmed failure| L
     L -->|Repair| F
 ```
 

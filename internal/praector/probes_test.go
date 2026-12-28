@@ -76,7 +76,7 @@ func managedProbeFixture(t *testing.T) (*Scheduler, Row, string) {
 	for file, body := range map[string]string{
 		"go.mod":        "module fixture\n\ngo 1.23\n",
 		"check_test.go": "package fixture\nimport \"testing\"\nfunc TestPass(t *testing.T){t.Run(\"one.two\", func(t *testing.T){});t.Run(\"three\",func(t *testing.T){})}\nfunc TestOther(t *testing.T){}\nfunc TestFail(t *testing.T){t.Fatal()}\nfunc TestSkip(t *testing.T){t.Skip()}\n",
-		"test_case.py":  "import pytest\ndef test_yes(): pass\n@pytest.mark.parametrize(\"x\", [1, 2])\ndef test_parameter(x): assert x > 0\ndef test_no(): pytest.skip()\n",
+		"test_case.py":  "import pytest\ndef test_yes(): pass\n@pytest.mark.parametrize(\"x\", [1, 2])\ndef test_parameter(x): assert x > 0\ndef test_no(): pytest.skip()\ndef test_fail(): assert False\ndef test_setup(unknown_fixture): pass\n",
 	} {
 		if e := os.WriteFile(filepath.Join(root, file), []byte(body), 0600); e != nil {
 			t.Fatal(e)

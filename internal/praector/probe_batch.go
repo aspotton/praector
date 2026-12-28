@@ -109,12 +109,38 @@ func (b probeBatch) command(probes []Probe, cfg GlobalConfig, pid string) ([]str
 	return cmd, nil
 }
 
-// A zero exit is insufficient. Attribute failures to the affected selector
-// when possible, including a failing descendant of a selected Go parent.
-func (b probeBatch) outcome(probes []Probe, out []byte) (passed bool, index int) {
+// The index identifies a confirmed failure or a missing individual pass.
+// No selector owns a process, collection or build error (index -1).
+func (b probeBatch) outcome(probes []Probe, out []byte, code int) (string, int) {
 	first := probes[b[0]]
 	if first.Runner == "project" {
-		return strings.TrimSpace(string(out)) == "PASS "+first.Target, b[0]
+		signal := strings.TrimSpace(string(out))
+		switch {
+		case code == 0 && signal == "PASS "+first.Target:
+			return "passed", -1
+		case code == 1 && signal == "FAIL "+first.Target:
+			return "failed", b[0]
+		case code == 0:
+			return "unconfirmed", b[0]
+		default:
+			return "unavailable", -1
+		}
+	}
+	if first.Runner == "pytest" {
+		// Usage / no tests collected: pytest may abort the entire batch
+		// before running the first (perfectly valid) node.
+		if code == 4 || code == 5 {
+			return "unconfirmed", -1
+		}
+		// Ignore captured test output that looks like another node's result.
+		if i := bytes.LastIndex(out, []byte("= short test summary info =")); i >= 0 {
+			out = out[i:]
+		} else {
+			return "unavailable", -1
+		}
+	}
+	if code != 0 && code != 1 {
+		return "unavailable", -1
 	}
 	byName := map[string]int{}
 	for _, i := range b {
@@ -124,64 +150,74 @@ func (b probeBatch) outcome(probes []Probe, out []byte) (passed bool, index int)
 		}
 		byName[name] = i
 	}
-	ok := map[int]bool{}
-	bad := false
+	passed := map[int]bool{}
+	incomplete := -1
+	blocked := false
 	for _, line := range bytes.Split(out, []byte("\n")) {
+		var name, action string
 		if first.Runner == "go" {
 			var event struct{ Action, Test string }
-			if json.Unmarshal(line, &event) != nil {
+			if json.Unmarshal(line, &event) != nil || event.Test == "" {
 				continue
 			}
-			if event.Action == "pass" {
-				if i, selected := byName[event.Test]; selected {
-					ok[i] = true
-				}
+			name, action = event.Test, event.Action
+		} else {
+			action, name, _ = strings.Cut(string(line), " ")
+			name, _, _ = strings.Cut(name, " - ")
+			switch action {
+			case "PASSED":
+				action = "pass"
+			case "FAILED":
+				action = "fail"
+			case "ERROR", "SKIPPED", "XFAIL", "XPASS":
+				action = "skip"
+			default:
+				continue
 			}
-			if event.Action == "skip" || event.Action == "fail" {
-				bad = true
-				for name := event.Test; name != ""; {
-					if i, selected := byName[name]; selected {
-						return false, i
-					}
-					j := strings.LastIndexByte(name, '/')
-					if j < 0 {
-						break
-					}
-					name = name[:j]
-				}
+			if _, exact := byName[name]; !exact {
+				name, _, _ = strings.Cut(name, "[")
 			}
-			continue
 		}
-		action, name, _ := strings.Cut(string(line), " ")
-		switch action {
-		case "PASSED", "FAILED", "SKIPPED", "XFAIL", "XPASS", "ERROR":
-		default:
-			continue
-		}
-		name, _, _ = strings.Cut(name, " - ")
 		i, selected := byName[name]
-		if !selected {
-			parent, _, param := strings.Cut(name, "[")
-			if param {
-				i, selected = byName[parent]
-			}
+		if action == "pass" && selected {
+			passed[i] = true
 		}
-		if action != "PASSED" {
-			bad = true
-			if selected {
-				return false, i
+		if action != "fail" && action != "skip" {
+			continue
+		}
+		blocked = true
+		// A failed Go descendant fails the selected parent. A package
+		// failure or an unrelated test cannot implicate a named leaf.
+		for !selected && first.Runner == "go" {
+			j := strings.LastIndexByte(name, '/')
+			if j < 0 {
+				break
 			}
-		} else if selected {
-			ok[i] = true
+			name = name[:j]
+			i, selected = byName[name]
+		}
+		if selected {
+			if action == "fail" && code == 1 {
+				return "failed", i
+			}
+			incomplete = i
 		}
 	}
+	// Exit 1 alone can mean a missing package, build or fixture error.
+	if code != 0 {
+		return "unavailable", -1
+	}
+	if incomplete >= 0 {
+		return "unconfirmed", incomplete
+	}
+	// Pytest can summarize a skip by file and line instead of node ID.
 	for _, i := range b {
-		if !ok[i] {
-			return false, i
+		if !passed[i] {
+			return "unconfirmed", i
 		}
 	}
-	if bad {
-		return false, -1
+	if blocked {
+		return "unconfirmed", -1
 	}
-	return true, -1
+	return "passed", -1
 }
