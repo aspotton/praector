@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -42,7 +41,6 @@ var (
 	databaseChange   = regexp.MustCompile(`(?i)\b(database|sqlite[0-9]*|sql|db)\b`)
 	strictChange     = regexp.MustCompile(`(?i)\b(schema|storage|persistence|migration|concurren\w*|transaction\w*|race|mutex|api|http|endpoint|protocol|webhook|recovery|durable|queue|cache)\b`)
 	comparisonChange = regexp.MustCompile(`(?i)\b(compar(e|ison|ator)|validat(e|or|ion)|parity|db diff|checker|audit|fingerprints?|canonicali[sz]\w*)\b`)
-	numberChange     = regexp.MustCompile(`(?i)\b(?:[a-z0-9_]*(?:limit|ceiling|threshold|maximum|minimum|batch_?size|cap)|(?:max|min|limit|cap)_?[a-z0-9_]*)\b(?:[ \t]+(?:int[0-9]*|of|is|to))?[ \t:=]*([0-9][0-9_,]*)\b`)
 )
 
 func documentationFile(path string) bool {
@@ -73,24 +71,8 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 		plan.Level = "basic"
 		return plan
 	}
-	risk := strings.ToLower(objective + " " + strings.Join(paths, " "))
-	var additions []string
-	test := false
-	for _, line := range strings.Split(diff, "\n") {
-		if strings.HasPrefix(line, "+++ ") {
-			file := strings.TrimPrefix(line, "+++ b/")
-			test = documentationFile(file) || strings.HasSuffix(file, "_test.go") || strings.HasPrefix(filepath.Base(file), "test_") || strings.Contains("/"+file, "/tests/")
-			continue
-		}
-		if !test && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			text := strings.TrimSpace(line[1:])
-			if !strings.HasPrefix(text, "//") && !strings.HasPrefix(text, "#") {
-				additions = append(additions, text)
-			}
-		}
-	}
-	added := strings.Join(additions, "\n")
-	risk = strings.NewReplacer("_", " ", "-", " ", "/", " ").Replace(risk + " " + added)
+	added, limits := productionCues(paths, diff)
+	risk := strings.NewReplacer("_", " ", "-", " ", "/", " ").Replace(objective + " " + added)
 	plan.Checks["behavior"] = "Exercise the integrated behavior through a real caller, including supported optional inputs. Assert the expected output."
 	database := databaseChange.MatchString(risk)
 	if level == "strict" || database || strictChange.MatchString(risk) {
@@ -101,30 +83,8 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 		plan.Checks["reject_change"] = "Mutate one protected field at a time, including derived fields. Assert that the checker diagnoses the exact corruption before normalization."
 		plan.Checks["preserve_equivalence"] = "Vary representation without changing meaning. Assert equivalence after legitimate normalization and consistent ID remapping."
 	}
-	// Prose may say "limit of 50000". Code must assign a named bound.
-	// A SQL lookup ending in LIMIT 1 does not declare a public capacity.
-	limits := numberChange.FindAllStringSubmatch(objective, -1)
-	for _, m := range numberChange.FindAllStringSubmatch(added, -1) {
-		if strings.ContainsAny(m[0], "=:") {
-			limits = append(limits, m)
-		}
-	}
-	for _, m := range limits {
-		n, e := strconv.ParseInt(strings.NewReplacer(",", "", "_", "").Replace(m[1]), 10, 63)
-		if e != nil || n < 1 {
-			continue
-		}
-		plan.Level = "strict"
-		plan.Checks["boundary:"+strconv.FormatInt(n, 10)] = fmt.Sprintf("Exercise %d, %d, %d. Include downstream limits, optional context and forced fallback through a public entry point. Use safe fixtures, never allocate unbounded input.", n-1, n, n+1)
-	}
-	if database {
-		for k := range plan.Checks {
-			if strings.HasPrefix(k, "boundary:") {
-				plan.Checks["downstream_budget"] = "Derive the effective per-query capacity from the backend parameter limit, fixed and optional arguments, and per-item cost. Force the large-input path at capacity and one over it, with and without context. Assert complete ordered results."
-				break
-			}
-		}
-	}
+	plan.addLimits(objective, limits, database)
+	plan.addInteractionChecks(risk)
 	if level == "critical" || criticalChange.MatchString(risk) {
 		plan.Level = "critical"
 		plan.Checks["invariant"] = "Demonstrate fail-closed or recovery behavior at the critical boundary, including denial or interruption and unchanged protected state."

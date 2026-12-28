@@ -1256,6 +1256,8 @@ that platform relies on a `PATH` Dolt until one exists.
 
 Inspect `praector collection show COL-ID`, then `praector result show T-ID`. Look for the gate's commit, required checks and receipts. The daemon stores JSON logs in `$PRAECTOR_HOME/artifacts/<task-id>/attempt-<number>/`. A failed selector or missing test can trigger an implementation repair. For a failed Task caused by missing tooling, correct the daemon environment first and run `praector task retry T-ID --reason "Runner restored"`. A completed negative verdict instead enters bounded repair. After two automatic repairs, inspect the last findings and resolve the remaining work through the coordinator. Never hand-edit receipts.
 
+For [revision findings](VERIFICATION.md#revision-findings), use a separate `Finding:` line per issue or a numbered Markdown heading. Check each regression, variation, control and alternate caller. A named Go subtest or pytest parameter can supply its own receipt. Compare the failure evidence to the actual assertions. Earlier failed selectors must still run. Allow time for both roles to execute every check in the same per-Task budget.
+
 ### Reviewer exits without a structured verdict
 
 A `review` or `plan_review` session may occasionally exit successfully without calling `praector result submit --stdin` with an explicit `verdict: pass|fail`. That is a reviewer protocol failure, not a substantive rejection of the implementation or plan. Praector retries the same durable review Task in a fresh Attempt while retry budget remains. Only after that budget is exhausted does the review become FAILED and coordinator attention become eligible.

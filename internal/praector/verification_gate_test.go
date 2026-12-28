@@ -208,7 +208,16 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 	}
 	memories, e := store.ListMemories(pid, "", "")
 	check(e)
-	if len(memories) != 1 || S(memories[0], "kind") != "verification_pattern" {
+	// The operator's duplicate report and the later failed boundary probe
+	// teach distinct patterns. Neither should copy the raw report.
+	sources := map[string]bool{}
+	for _, memory := range memories {
+		if S(memory, "kind") != "verification_pattern" || strings.Contains(S(memory, "text"), "Duplicate records from competing writers") {
+			t.Fatal(memory)
+		}
+		sources[S(memory, "task_id")] = true
+	}
+	if len(memories) != 2 || !sources[S(rc, "id")] || !sources[S(challenge, "id")] {
 		t.Fatal(memories)
 	}
 }

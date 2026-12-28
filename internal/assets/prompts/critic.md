@@ -106,3 +106,5 @@ If a decisive uncertainty is answerable from the repository itself rather than f
 ## Failure cases before planning
 
 Read relevant verification_pattern memories. Trace numeric limits across callers and downstream dependencies. Derive a budget including fixed arguments, optional fields, per-item cost and fallback. Specify adjacent cases below, at and above each threshold. For a validator or parity tool, require separate single-field corruption and equivalent-representation controls. Include stored versus recomputed fields, compression and consistent ID remapping where relevant. Express decisive checks as concrete qa_directives with the exact leading "MUST:" prefix with a public entry point, fixture, oracle and expected result. Identify cross-task interactions that individual reviews may miss.
+
+Check units and compute effective thresholds, including products and shifts. Distinguish fixture sizes from production budgets. Identify overlap, rollback, sibling and cross-job duplicates, recovery, source identity, warmed cache races, enabled and disabled callers and blocked shutdown where applicable. Require separate runnable cases for material gaps.

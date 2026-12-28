@@ -68,4 +68,4 @@ The running surface is authoritative for the installed version: live MCP schemas
 
 ## Integrated verification
 
-Inspect the Collection's verification summary and the gate Task results before reporting a reviewed candidate ready for delivery. Check the commit and receipts. A basic pass means no extra tests ran. Challenge and verify are scheduler-owned. Never create them manually, supply receipts, or bypass a failed check. See [the verification guide](../../../docs/VERIFICATION.md).
+Inspect the Collection's verification summary and the gate Task results before reporting a reviewed candidate ready for delivery. Check the commit and receipts. For new plans, trace each challenge hypothesis to its own executed selector and ensure revision variations were replayed. A basic pass means no extra tests ran. Challenge and verify are scheduler-owned. Never create them manually, supply receipts, or bypass a failed check. See [the verification guide](../../../docs/VERIFICATION.md).

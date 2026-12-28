@@ -43,16 +43,26 @@ flowchart TD
 
 ## Deriving useful checks
 
-Praector examines the objective, changed paths and added production lines. This is a heuristic. For numeric cues, the objective can use prose such as "limit of 50000". Code additions must assign a named bound. An incidental SQL `LIMIT 1` or connection timeout does not establish a row capacity. The critic and plan reviewer must still trace material assumptions through callers, dependencies and fallback paths. Put a concrete acceptance requirement in a QA directive with a leading `MUST:` or `MUST NOT:` to require its own selector outside basic mode. Each check key appears in `verification_plan.checks`. A single parameterized test can cover several inputs. The required test must already be committed to the candidate.
+Praector examines the objective, changed paths and added production lines. This is a heuristic. It skips documentation, common test and fixture paths and the top-level `parity/*.py` harness for production cues. A test-only change still needs behavior coverage unless the policy is basic. For numeric cues, the objective can use prose such as "limit of 50000". Code additions must assign a named bound. An incidental SQL `LIMIT 1` or connection timeout does not establish a row capacity. The critic and plan reviewer must still trace material assumptions through callers, dependencies and fallback paths. Put a concrete acceptance requirement in a QA directive with a leading `MUST:` or `MUST NOT:` to require its own selector outside basic mode. Each check key appears in `verification_plan.checks`. A single parameterized test can cover several inputs. The required test must already be committed to the candidate.
 
 | Cue | Required check or change in level |
 | --- | --- |
 | Non-basic candidate | `behavior` exercises a real caller. Each mandatory QA directive adds its own ID. |
 | Database, storage, concurrency, API, cache or recovery | At least strict. |
-| Recognized positive numeric limit, cap or batch size | `boundary:N` covers N−1, N and N+1. Use bounded simulations for impractical sizes. |
-| Database plus numeric limit | `downstream_budget` accounts for fixed arguments, optional context and per-item cost. Force the large-input path. |
+| Recognized positive numeric limit, cap or batch size | `boundary:N` covers N−1, N and N+1. Separate declarations with the same value can add `:2`, `:3` and so on. Use bounded simulations for impractical sizes. |
+| Database plus item capacity | `downstream_budget` accounts for fixed arguments, optional context and per-item cost. Force the large-input path. |
 | Comparison, parity, fingerprint or validation | Distinct `reject_change` and `preserve_equivalence` selectors exercise both sides of the checker. |
+| Concurrency or contested state | `overlap` requires actual overlapping work and a final-state assertion. |
+| Transaction or rollback | `atomicity` tests interruption, persistent state and retry. |
+| Duplicate or idempotent processing | `deduplication` tests within-batch and across-delivery duplicates with a distinct control. |
+| Cache plus freshness cues | `cache_freshness` checks stale publication and eviction against a warmed generation. |
+| Restart or recovery plus durable state or workers | `recovery` exercises ownership and replay after partial completion. |
+| Provenance or source identity | `provenance` mutates identity or scope while preserving valid content. |
+| Disabled or read-only mode plus shared or writable behavior | `mode_isolation` checks the same edge input through different modes. |
+| Cancellation or shutdown plus in-flight work | `shutdown` holds the dependency open and checks bounded exit and late writes. |
 | Sensitive operations such as authorization, destructive writes or payments | Critical, including `invariant`. |
+
+A single-line integer expression such as `maxResponse = 8 << 20` yields a check at 8,388,608 bytes. Check descriptions include the declaration, location and inferred unit. Bounds support literals, parentheses, addition, subtraction, multiplication, exact division and shifts within a nonnegative signed 64-bit range. Expressions longer than 128 bytes, unknown names, overflow and fractional results are skipped. Heuristic units distinguish bytes, tokens, durations and operation counts from item capacities. Only the latter contribute to database parameter checks. Review inferred units, multiline expressions and runtime limits manually and capture missing obligations with mandatory QA.
 
 For example, a public limit of 50,000 rows does not imply that the database accepts that many parameters in a statement. With a fixture limit of 32,766, two fixed parameters and one per row, the effective batch holds 32,764 rows. Add a third fixed parameter and the capacity drops to 32,763. Test both sides of each effective boundary with consistent ordering, full results and forced fallback. Also exercise 49,999, 50,000 and 50,001 at the public interface.
 
