@@ -112,7 +112,11 @@ func passingProposal(t Row, plan VerificationPlan, r Row) (*proposal, error) {
 	if err := validateChecks(plan, probes); err != nil {
 		return nil, err
 	}
-	return &proposal{probes: probes, hypotheses: hypotheses}, nil
+	q := &proposal{probes: probes, hypotheses: hypotheses}
+	if err := q.validateRevisions(S(t, "profile"), plan); err != nil {
+		return nil, err
+	}
+	return q, nil
 }
 
 func validateChecks(plan VerificationPlan, probes []Probe) error {

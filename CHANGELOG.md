@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+- Carried operator findings and failed integrated checks into revision plans. Each finding requires a reproducer, independent variation, positive control and alternate caller. The verifier reruns the challenge variation and previously failing selectors. Added same-commit revision and replay tests.
+
 - Bound each challenge hypothesis to a distinct executed check and its scheduler receipt. Added exact Go subtest and pytest parameter selectors, with coverage and tampering tests. Previously frozen plans keep their original contract.
 
 - Added risk-based verification for new implementation Collections. Independent challenge and final verification use the integration commit, named Go, pytest or project tests, scheduler-recorded results and up to two automatic repair cycles. Existing Collections keep their previous rules.

@@ -100,12 +100,21 @@ func decideVerification(c Row, tasks Rows) (d verificationDecision) {
 		}
 	} else if d.verified != nil {
 		p, _ := taskVerificationPlan(d.verified)
-		if p.needsChallenge() && S(d.challenge, "reason") != S(d.verified, "reason") {
+		if p.needsChallenge() && !matchingChallenge(d.challenge, p) {
 			d.blocked = "missing matching independent challenge"
 		}
 	}
 	return
 }
+func matchingChallenge(challenge Row, verify VerificationPlan) bool {
+	plan, err := taskVerificationPlan(challenge)
+	if err != nil || len(plan.Variations) != 0 {
+		return false
+	}
+	plan.Variations, err = challengeVariations(challenge, plan)
+	return err == nil && reflect.DeepEqual(plan, verify)
+}
+
 func requireVerifiedHead(c Row, tasks Rows, head string) error {
 	d := decideVerification(c, tasks)
 	if d.blocked != "" {
@@ -131,7 +140,7 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 	if d.failed != nil {
 		failed := S(d.failed, "id")
 		r := M(d.failed, "result")
-		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
+		obj := fmt.Sprintf("Repair integrated verification failure %s. Add a regression that reproduces the failure before fixing it. Keep existing assertions. Provide distinct named cases per finding for the reproducer, adjacent variations, a valid control and a different affected caller or mode. %s%s", failed, S(r, "summary"), repairFindingsDigest(r))
 		_, _, err = s.Store.RequestTask(failed, RequestTaskOptions{verificationRepair: true, Profile: "implement", Title: "Repair verification failure " + failed, Objective: obj, Reason: "Integrated candidate failed verification", DependsOn: []string{failed}, WorkspaceMode: "collection", Limits: s.limits(project)})
 		return err
 	}
@@ -154,6 +163,10 @@ func (s *Scheduler) stageVerification(sn *collectionSnapshot) error {
 		}
 		if plan.Head != head {
 			return errors.New("integration head moved after challenge, request a collection revision")
+		}
+		plan.Variations, err = challengeVariations(d.challenge, plan)
+		if err != nil {
+			return err
 		}
 		deps = append(deps, S(d.challenge, "id"))
 	} else {

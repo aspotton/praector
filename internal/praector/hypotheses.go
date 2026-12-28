@@ -15,7 +15,10 @@ type Hypothesis struct {
 	Trigger    string `json:"trigger"`
 	Path       string `json:"path"`
 	Observable string `json:"observable"`
+	Before     string `json:"before,omitempty"`
 }
+
+func normalizedClaim(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
 
 func challengeEvidence(t Row, plan VerificationPlan, r Row) (map[string]*Hypothesis, error) {
 	if S(t, "profile") != "challenge" {
@@ -36,7 +39,7 @@ func challengeEvidence(t Row, plan VerificationPlan, r Row) (map[string]*Hypothe
 	byCheck := make(map[string]*Hypothesis, len(claims))
 	seen := make(map[[4]string]string)
 	for _, h := range claims {
-		if plan.Checks[h.Check] == "" || byCheck[h.Check] != nil {
+		if len(h.Before) > 4096 || plan.Checks[h.Check] == "" || byCheck[h.Check] != nil {
 			return nil, fmt.Errorf("unknown or duplicate hypothesis for %q", h.Check)
 		}
 		fields := [4]string{h.Invariant, h.Trigger, h.Path, h.Observable}
@@ -44,7 +47,7 @@ func challengeEvidence(t Row, plan VerificationPlan, r Row) (map[string]*Hypothe
 			if len(v) > 4096 || strings.TrimSpace(v) == "" {
 				return nil, fmt.Errorf("incomplete or oversized hypothesis for %s", h.Check)
 			}
-			fields[i] = strings.ToLower(strings.Join(strings.Fields(v), " "))
+			fields[i] = normalizedClaim(v)
 		}
 		if prev := seen[fields]; prev != "" {
 			return nil, fmt.Errorf("identical hypotheses for %s and %s", prev, h.Check)

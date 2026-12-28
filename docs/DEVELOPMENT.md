@@ -513,7 +513,7 @@ Examples:
 
 ## Integrated verification tests
 
-Keep the classifier and generation digest in `verification.go`, the shared terminal decision and staging in `verification_gate.go`, and fixed runner protocols in `probes.go`. Update the [verification matrix](VERIFICATION.md) whenever check IDs or interpretation change. Keep the snapshot query count constant and treat model-supplied outcomes as untrusted.
+Keep the classifier and generation digest in `verification.go`, the shared terminal decision and staging in `verification_gate.go`, revision grouping and replay rules in `verification_revision.go`, and fixed runner protocols in `probes.go`. Update the [verification matrix](VERIFICATION.md) whenever check IDs or interpretation change. Keep the snapshot query count constant and treat model-supplied outcomes as untrusted.
 
 ```bash
 go test ./internal/praector -run 'Test(Verification|IntegratedVerification|BasicVerification|ManagedProbe|ProbeSelector)'

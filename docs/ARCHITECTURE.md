@@ -375,7 +375,7 @@ flowchart TD
     C --> A
     B -->|Pass| D{"All tasks settled and reviewed?"}
     D -->|No| E["Continue remaining work"]
-    D -->|Yes| F["Freeze commit and checks"]
+    D -->|Yes| F["Freeze commit, checks and revision findings"]
     F -->|Strict or critical| G["Challenge and run selected tests"]
     F -->|Standard| H["Verify and run selected tests"]
     G -->|Pass| H
@@ -395,7 +395,7 @@ Historical failed reviews remain visible for provenance; they do not permanently
 
 ### Final candidate
 
-[Integrated verification](VERIFICATION.md) follows the existing implementation coverage, delivery and critic checks. A missing gate keeps a settled Collection running until the scheduler stages the next Task. A fresh implementation, review or mandatory QA change invalidates prior evidence. The terminal predicate and delivery paths share `decideVerification`. A live Git lookup at the delivery boundary must agree with the recorded SHA. New PR pushes use the pinned object as the source of the refspec. Direct acceptance merges the resolved object after rechecking it.
+[Integrated verification](VERIFICATION.md) follows the existing implementation coverage, delivery and critic checks. A missing gate keeps a settled Collection running until the scheduler stages the next Task. A fresh implementation, review, operator revision or mandatory QA change invalidates prior evidence. The scheduler derives revision checks from completed Tasks in the existing snapshot. A verifier inherits the exact challenger variation for each finding. Delivery reconstructs that binding from the completed challenge. The terminal predicate and delivery paths share `decideVerification`. A live Git lookup at the delivery boundary must agree with the recorded SHA. New PR pushes use the pinned object as the source of the refspec. Direct acceptance merges the resolved object after rechecking it.
 
 ## Gate traceability
 

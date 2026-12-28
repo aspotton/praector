@@ -67,6 +67,8 @@ Read-only strategic technical advisor. It reasons through difficult tradeoffs an
 
 These read-only roles belong to the scheduler. Do not delegate them with `task request`. The Envelope includes `verification_level` for new Collections and a frozen `verification_plan` for those two roles. The challenger receives no completed dependency summaries. Both require structured verdicts. In [contract 2](VERIFICATION.md#worker-result-and-runners), each check needs a distinct selector and each challenge claim must identify its check, invariant, trigger, path and observable. A free-text exit cannot pass.
 
+For [revision groups](VERIFICATION.md#revision-findings), include `before` in each challenge regression hypothesis. The verifier submits each pinned variation verbatim. Each role reruns any previously failed selector.
+
 ## Built-in profile prompts
 
 Solution selection guides engineering decisions within each role's authority. Finding that existing behavior meets the objective still requires evidence and the usual result submission. All planning, verification, and review requirements remain in force.

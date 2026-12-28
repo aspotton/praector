@@ -8,7 +8,7 @@ import (
 func fixtureHypotheses(probes []Probe) []Hypothesis {
 	var claims []Hypothesis
 	for _, p := range probes {
-		claims = append(claims, Hypothesis{Check: p.Check, Invariant: "all results retained", Trigger: p.Scenario, Path: "lookup via " + p.Target, Observable: p.Expected})
+		claims = append(claims, Hypothesis{Check: p.Check, Invariant: "all results retained", Trigger: p.Scenario, Path: "lookup via " + p.Target, Observable: p.Expected, Before: "original reproducer described by operator"})
 	}
 	return claims
 }

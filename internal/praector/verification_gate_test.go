@@ -155,6 +155,39 @@ func TestIntegratedVerificationLifecycle(t *testing.T) {
 	if requireVerifiedHead(c, tasks, head) == nil {
 		t.Fatal("missing receipts allowed")
 	}
+	// A real operator revision survives the OPEN -> SATISFIED transition.
+	// Keep the same Git head to isolate generation and evidence invalidation.
+	_, rc, e := store.RequestCollectionRevision(cid, "Finding: Duplicate records from competing writers")
+	check(e)
+	fix, _, e := store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: "implement", Title: "Correct duplicate writes", Objective: "Apply revision"})
+	check(e)
+	_, _, e = store.CreateTask(CreateTaskOptions{ProjectID: pid, CollectionID: cid, Profile: "review", Title: "Review duplicate fix", Objective: "Check revision", DependsOn: []string{S(fix, "id")}, AttachReviewVerifies: true})
+	check(e)
+	check(store.Mutate("UPDATE tasks SET status='COMPLETE', result_json='{\"verdict\":\"pass\"}' WHERE status!='COMPLETE' AND collection_id="+SQLLiteral(cid), "revision fixture"))
+	if requireVerifiedHead(c, list(), head) == nil {
+		t.Fatal("reused pre-revision proof")
+	}
+	challenge = stage("challenge")
+	revised, e := taskVerificationPlan(challenge)
+	check(e)
+	group := "revision:" + S(rc, "id") + ":1"
+	if len(revised.Revisions) != 1 || revised.Revisions[group].Source != S(rc, "id") || len(revised.Variations) != 0 {
+		t.Fatal(revised)
+	}
+	complete(challenge, false)
+	verify = stage("verify")
+	replay, e := taskVerificationPlan(verify)
+	check(e)
+	if replay.Variations[group+":variation"].Target == "" {
+		t.Fatal("missing pinned variation", replay)
+	}
+	complete(verify, false)
+	check(requireVerifiedHead(c, list(), head))
+	state, e = store.reconcileCollectionBatched(cid, s.stageVerification)
+	check(e)
+	if state != "COMPLETE" {
+		t.Fatal(state)
+	}
 	// Different review result, same commit. Never reuse evidence after a revision.
 	check(store.Mutate("UPDATE tasks SET result_json='{\"verdict\":\"pass\",\"summary\":\"revised\"}' WHERE id="+SQLLiteral(S(review, "id")), "revision"))
 	challenge = stage("challenge")

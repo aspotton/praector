@@ -17,11 +17,13 @@ const verificationContract = 2
 // VerificationPlan is frozen in a scheduler-owned Task, independent of the
 // proposed tests. A worker cannot drop a requirement by omitting it in a result.
 type VerificationPlan struct {
-	Contract   int               `json:"contract,omitempty"`
-	Generation string            `json:"generation"`
-	Head       string            `json:"head"`
-	Level      string            `json:"level"`
-	Checks     map[string]string `json:"checks"`
+	Contract   int                        `json:"contract,omitempty"`
+	Generation string                     `json:"generation"`
+	Head       string                     `json:"head"`
+	Level      string                     `json:"level"`
+	Checks     map[string]string          `json:"checks"`
+	Revisions  map[string]RevisionFinding `json:"revisions,omitempty"`
+	Variations map[string]Probe           `json:"variations,omitempty"`
 }
 
 func verificationRole(p string) bool { return p == "challenge" || p == "verify" }
@@ -66,7 +68,8 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 			docs = false
 		}
 	}
-	if level == "basic" || (level == "auto" && docs) {
+	findings := revisionFindings(tasks)
+	if level == "basic" || (level == "auto" && docs && len(findings) == 0) {
 		plan.Level = "basic"
 		return plan
 	}
@@ -131,16 +134,20 @@ func verificationPlan(objective, level string, paths []string, diff string, task
 			plan.Checks[d.ID] = d.Text
 		}
 	}
+	plan.addRevisions(findings)
 	return plan
 }
 
 // Bind proof to the completed implementation/review set, including new
 // revision work even when the resulting Git tree did not change.
 func verificationGeneration(tasks Rows) string {
-	var ids []string
+	var ids, revisions []string
 	impl := false
 	for _, t := range tasks {
 		p := S(t, "profile")
+		if acceptanceRevision(t) {
+			revisions = append(revisions, JSONDumps([]string{S(t, "id"), S(t, "reason")}))
+		}
 		if S(t, "status") != TaskComplete || (p != "implement" && p != "review") {
 			continue
 		}
@@ -155,8 +162,23 @@ func verificationGeneration(tasks Rows) string {
 			ids = append(ids, d.ID+":"+d.Text)
 		}
 	}
-	sort.Strings(ids)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(JSONDumps(ids))))
+	digest := func(inputs []string) string {
+		sort.Strings(inputs)
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(JSONDumps(inputs))))
+	}
+	if len(revisions) > 0 {
+		// Honor an unversioned plan already frozen for this exact reviewed
+		// work. A subsequent repair/revision must add reviewed work.
+		old := digest(ids)
+		for _, t := range tasks {
+			if verificationRole(S(t, "profile")) && S(t, "status") != TaskCancelled && S(t, "status") != TaskSuperseded {
+				if p, err := taskVerificationPlan(t); err == nil && p.Contract == 0 && p.Generation == old {
+					return old
+				}
+			}
+		}
+	}
+	return digest(append(ids, revisions...))
 }
 
 func taskVerificationPlan(task Row) (VerificationPlan, error) {
