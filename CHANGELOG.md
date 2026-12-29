@@ -6,6 +6,8 @@ All notable changes to Praector are recorded here. README and focused documentat
 
 ## Unreleased
 
+## [0.4.4] - 2026-12-29
+
 ## [0.4.3] - 2026-12-28
 
 - Recognize SQL writes in added production statements and string literals even when no database is named in the objective. Preserve the separate numeric limit checks and avoid duplicating transaction coverage.
